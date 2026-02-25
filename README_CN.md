@@ -1,0 +1,120 @@
+# rust-chain
+
+> 基于 Rust 构建的以太坊智能合约 HTTP API 服务，使用 Axum 和 ethers-rs 实现链上数据交互。
+
+[English Documentation](./README.md)
+
+## 项目简介
+
+**rust-chain** 提供轻量级 RESTful API，用于读取以太坊 Counter 智能合约的链上状态。展示了如何使用 Rust 异步生态将传统 Web 服务与区块链数据桥接。
+
+## 技术栈
+
+| 层级 | 技术 | 用途 |
+|------|-----|------|
+| HTTP 服务 | **Axum 0.8** | 异步 Web 框架，类型安全路由 |
+| 异步运行时 | **Tokio** | 多线程异步执行器 |
+| 区块链交互 | **ethers-rs v2** | 以太坊 JSON-RPC 客户端 & ABI 绑定 |
+| 智能合约 | **Solidity ^0.8.20** | 链上 Counter 合约 |
+| 合约工具链 | **Foundry** | 编译、测试、部署 Solidity 合约 |
+| 错误处理 | **thiserror** | 自定义错误类型 |
+| 日志系统 | **tracing** | 结构化异步日志 |
+| 序列化 | **serde + serde_json** | JSON 请求/响应处理 |
+
+## 架构设计
+
+```
+┌──────────────────────────────────┐
+│          HTTP 客户端              │
+│   GET /number   GET /block       │
+└──────────────┬───────────────────┘
+               │
+       ┌───────▼────────┐
+       │   Axum 路由层   │
+       │   (routes.rs)   │
+       └───────┬─────────┘
+               │
+       ┌───────▼─────────┐
+       │  Counter 封装层  │
+       │  (counter.rs)    │
+       └───────┬──────────┘
+               │
+       ┌───────▼──────────────┐
+       │  ethers-rs Provider   │
+       │  + ABI 代码生成        │
+       └───────┬───────────────┘
+               │
+       ┌───────▼──────────────┐
+       │  以太坊 JSON-RPC      │
+       │  (本地节点 / 测试网)   │
+       └──────────────────────┘
+```
+
+## API 接口
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| `GET` | `/number` | 返回智能合约中的当前计数值 |
+| `GET` | `/block` | 返回当前连接链的最新区块号 |
+
+## 快速开始
+
+### 环境要求
+
+- [Rust](https://rustup.rs/)（edition 2024）
+- [Foundry](https://book.getfoundry.sh/getting-started/installation)（智能合约开发工具链）
+
+### 构建与运行
+
+```bash
+# 构建项目
+cargo build
+
+# 运行服务
+cargo run
+```
+
+### 智能合约开发
+
+```bash
+# 编译合约
+cd contracts && forge build
+
+# 运行全部测试（含模糊测试）
+cd contracts && forge test
+
+# 运行单个测试
+cd contracts && forge test --match-test test_Increment
+```
+
+### 部署合约
+
+```bash
+# 设置私钥（切勿提交到代码仓库）
+export PRIVATE_KEY=<your-private-key>
+
+# 部署到本地 Anvil 节点
+cd contracts && forge script script/Counter.s.sol --rpc-url http://127.0.0.1:8545 --broadcast
+```
+
+## 项目结构
+
+```
+rust-chain/
+├── src/
+│   ├── main.rs          # 程序入口
+│   ├── lib.rs           # 模块导出
+│   ├── counter.rs       # 合约封装（abigen! 绑定）
+│   ├── routes.rs        # HTTP 路由处理 + 错误类型
+│   └── counter.json     # 合约 ABI 定义
+├── contracts/
+│   ├── src/Counter.sol   # Solidity 智能合约
+│   ├── test/Counter.t.sol# 合约测试（单元 + 模糊）
+│   └── script/Counter.s.sol # 部署脚本
+├── Cargo.toml
+└── foundry.toml
+```
+
+## 许可证
+
+MIT
