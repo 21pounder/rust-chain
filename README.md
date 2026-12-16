@@ -70,7 +70,12 @@
 # Build the Rust project
 cargo build
 
-# Run the server
+# Use the RPC URL and deployed Counter address for the same network
+export RPC_URL=http://127.0.0.1:8545
+export CONTRACT_ADDRESS='<deployed-counter-address>'
+
+# The default listen address is 127.0.0.1:3000
+# export LISTEN_ADDR=127.0.0.1:8080
 cargo run
 ```
 
