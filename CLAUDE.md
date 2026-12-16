@@ -21,7 +21,7 @@ Rust HTTP API (Axum) that reads from an Ethereum Counter smart contract via ethe
 
 - `src/config.rs` — Reads `RPC_URL`, `CONTRACT_ADDRESS`, and optional `LISTEN_ADDR` (default `127.0.0.1:3000`).
 - `src/counter.rs` — Reads the latest block number from the provider and the Counter value through bindings generated from `src/counter.json`.
-- `src/routes.rs` — Defines the Axum router and maps contract and provider errors to HTTP 500.
+- `src/routes.rs` — Defines the Axum router, enforces a five-second RPC deadline, and returns JSON errors with HTTP 502 or 504.
 - `src/main.rs` — Assembles the provider and router, then starts the HTTP server.
 - `contracts/` — Foundry project containing the Counter Solidity contract, tests, and deployment script.
 

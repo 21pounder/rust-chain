@@ -57,6 +57,13 @@
 | `GET` | `/number` | Returns the current counter value from the smart contract |
 | `GET` | `/block` | Returns the latest block number from the connected chain |
 
+Both endpoints return decimal values as JSON strings. Each RPC query has a five-second deadline. Errors return a JSON object with `code` and `message` fields.
+
+| HTTP status | Error code | Condition |
+|-------------|------------|-----------|
+| `502 Bad Gateway` | `rpc_error` | The RPC request or contract query failed |
+| `504 Gateway Timeout` | `rpc_timeout` | The RPC query exceeded the deadline |
+
 ## Getting Started
 
 ### Prerequisites
