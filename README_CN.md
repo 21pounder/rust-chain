@@ -86,6 +86,18 @@ export CONTRACT_ADDRESS='<已部署的合约地址>'
 cargo run
 ```
 
+### API 集成测试
+
+```bash
+# 使用模拟 JSON-RPC 节点测试 HTTP 接口
+cargo test --locked
+
+# 在本地 Anvil 部署 Counter，再通过 HTTP 接口读取链上状态
+cargo test --locked --test api serves_deployed_counter_state_on_anvil -- --ignored
+```
+
+Anvil 测试需要在 `PATH` 中提供 `anvil` 和 `forge`。测试会启动独立的本地节点，并使用 Anvil 内置账户。
+
 ### 智能合约开发
 
 ```bash

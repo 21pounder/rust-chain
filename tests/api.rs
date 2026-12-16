@@ -1,0 +1,170 @@
+use std::{path::Path, process::Command, sync::Arc, time::Duration};
+
+use axum::{Json, Router, extract::State, routing::post};
+use ethers::{
+    providers::{Http, Middleware, Provider},
+    types::{Address, U256},
+    utils::Anvil,
+};
+use reqwest::{Client, StatusCode, header::CONTENT_TYPE};
+use rust_chain::{counter::Counter, routes};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+
+#[derive(Clone, Copy)]
+enum MockReply {
+    Success,
+    RpcError,
+    Stall,
+}
+
+async fn serve(app: Router) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+
+async fn start_api(counter: Counter) -> String {
+    serve(routes::router(counter)).await
+}
+
+async fn start_mock_api(reply: MockReply) -> String {
+    let rpc_url = serve(Router::new().route("/", post(mock_rpc)).with_state(reply)).await;
+    let provider = Provider::<Http>::try_from(rpc_url.as_str()).unwrap();
+    start_api(Counter::new(
+        Arc::new(provider),
+        Address::from_low_u64_be(1),
+    ))
+    .await
+}
+
+async fn mock_rpc(State(reply): State<MockReply>, Json(request): Json<Value>) -> Json<Value> {
+    let mut response = json!({ "jsonrpc": "2.0", "id": request["id"] });
+    match reply {
+        MockReply::Success => {
+            response["result"] = match request["method"].as_str() {
+                Some("eth_call") => json!(format!("0x{:064x}", U256::MAX)),
+                Some("eth_blockNumber") => json!("0x7b"),
+                method => panic!("unexpected RPC method {method:?}"),
+            };
+        }
+        MockReply::RpcError => {
+            response["error"] = json!({ "code": -32000, "message": "mock node failure" });
+        }
+        MockReply::Stall => std::future::pending::<()>().await,
+    }
+    Json(response)
+}
+
+fn http_client() -> Client {
+    Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap()
+}
+
+async fn assert_response(client: &Client, url: &str, path: &str, status: StatusCode, body: Value) {
+    let response = client.get(format!("{url}{path}")).send().await.unwrap();
+    assert_eq!(response.status(), status, "{path}");
+    assert_eq!(
+        response.headers()[CONTENT_TYPE],
+        "application/json",
+        "{path}"
+    );
+    assert_eq!(response.json::<Value>().await.unwrap(), body, "{path}");
+}
+
+#[tokio::test]
+async fn returns_decimal_json_strings() {
+    let url = start_mock_api(MockReply::Success).await;
+    let client = http_client();
+    assert_response(
+        &client,
+        &url,
+        "/number",
+        StatusCode::OK,
+        json!(U256::MAX.to_string()),
+    )
+    .await;
+    assert_response(&client, &url, "/block", StatusCode::OK, json!("123")).await;
+}
+
+#[tokio::test]
+async fn returns_a_stable_502_for_rpc_errors() {
+    let url = start_mock_api(MockReply::RpcError).await;
+    let client = http_client();
+    let body = json!({ "code": "rpc_error", "message": "Blockchain RPC request failed" });
+    for path in ["/number", "/block"] {
+        assert_response(&client, &url, path, StatusCode::BAD_GATEWAY, body.clone()).await;
+    }
+}
+
+#[tokio::test]
+async fn returns_a_stable_504_for_stalled_rpc_requests() {
+    let url = start_mock_api(MockReply::Stall).await;
+    let client = http_client();
+    let body = json!({ "code": "rpc_timeout", "message": "Blockchain RPC request timed out" });
+    tokio::join!(
+        assert_response(
+            &client,
+            &url,
+            "/number",
+            StatusCode::GATEWAY_TIMEOUT,
+            body.clone()
+        ),
+        assert_response(&client, &url, "/block", StatusCode::GATEWAY_TIMEOUT, body),
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Foundry's anvil and forge on PATH"]
+async fn serves_deployed_counter_state_on_anvil() {
+    let anvil = Anvil::new().spawn();
+    let rpc_url = format!("http://127.0.0.1:{}", anvil.port());
+    let sender = format!("{:#x}", anvil.addresses()[0]);
+    let output = Command::new("forge")
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("contracts"))
+        .args([
+            "create",
+            "src/Counter.sol:Counter",
+            "--rpc-url",
+            &rpc_url,
+            "--from",
+            &sender,
+            "--unlocked",
+            "--broadcast",
+            "--json",
+        ])
+        .output()
+        .expect("could not run forge create");
+    assert!(
+        output.status.success(),
+        "forge create failed: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let deployment: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let address = serde_json::from_value(deployment["deployedTo"].clone()).unwrap();
+    let provider = Arc::new(Provider::<Http>::try_from(rpc_url.as_str()).unwrap());
+    let counter = Counter::new(provider.clone(), address);
+    let url = start_api(counter.clone()).await;
+    let client = http_client();
+
+    assert_response(&client, &url, "/number", StatusCode::OK, json!("0")).await;
+    let increment = counter.contract.increment().from(anvil.addresses()[0]);
+    let receipt = increment.send().await.unwrap().await.unwrap().unwrap();
+    assert_eq!(receipt.status.unwrap().as_u64(), 1);
+
+    assert_response(&client, &url, "/number", StatusCode::OK, json!("1")).await;
+    let latest_block = provider.get_block_number().await.unwrap();
+    assert_eq!(Some(latest_block), receipt.block_number);
+    assert_response(
+        &client,
+        &url,
+        "/block",
+        StatusCode::OK,
+        json!(latest_block.to_string()),
+    )
+    .await;
+}

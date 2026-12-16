@@ -86,6 +86,18 @@ export CONTRACT_ADDRESS='<deployed-counter-address>'
 cargo run
 ```
 
+### API Integration Tests
+
+```bash
+# Run the HTTP tests against a mock JSON-RPC server
+cargo test --locked
+
+# Deploy Counter on a local Anvil node and query it through the HTTP API
+cargo test --locked --test api serves_deployed_counter_state_on_anvil -- --ignored
+```
+
+The Anvil test requires `anvil` and `forge` on `PATH`. It starts its own local node and uses one of Anvil's built-in accounts.
+
 ### Smart Contract Development
 
 ```bash
