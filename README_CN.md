@@ -70,7 +70,12 @@
 # 构建项目
 cargo build
 
-# 运行服务
+# 配置同一条链的 RPC 地址和已部署的 Counter 合约地址
+export RPC_URL=http://127.0.0.1:8545
+export CONTRACT_ADDRESS='<已部署的合约地址>'
+
+# 默认监听 127.0.0.1:3000，可通过 LISTEN_ADDR 修改
+# export LISTEN_ADDR=127.0.0.1:8080
 cargo run
 ```
 
