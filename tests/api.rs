@@ -1,4 +1,4 @@
-use std::{path::Path, process::Command, sync::Arc, time::Duration};
+use std::{collections::HashMap, path::Path, process::Command, sync::Arc, time::Duration};
 
 use axum::{Json, Router, extract::State, routing::post};
 use ethers::{
@@ -13,7 +13,11 @@ use tokio::net::TcpListener;
 
 #[derive(Clone, Copy)]
 enum MockReply {
-    Success,
+    Success {
+        number: U256,
+        block: u64,
+        contract: Address,
+    },
     RpcError,
     Stall,
 }
@@ -30,22 +34,31 @@ async fn start_api(counter: Counter) -> String {
 }
 
 async fn start_mock_api(reply: MockReply) -> String {
+    start_api(mock_counter(reply, Address::from_low_u64_be(1)).await).await
+}
+
+async fn mock_counter(reply: MockReply, address: Address) -> Counter {
     let rpc_url = serve(Router::new().route("/", post(mock_rpc)).with_state(reply)).await;
     let provider = Provider::<Http>::try_from(rpc_url.as_str()).unwrap();
-    start_api(Counter::new(
-        Arc::new(provider),
-        Address::from_low_u64_be(1),
-    ))
-    .await
+    Counter::new(Arc::new(provider), address)
 }
 
 async fn mock_rpc(State(reply): State<MockReply>, Json(request): Json<Value>) -> Json<Value> {
     let mut response = json!({ "jsonrpc": "2.0", "id": request["id"] });
     match reply {
-        MockReply::Success => {
+        MockReply::Success {
+            number,
+            block,
+            contract,
+        } => {
             response["result"] = match request["method"].as_str() {
-                Some("eth_call") => json!(format!("0x{:064x}", U256::MAX)),
-                Some("eth_blockNumber") => json!("0x7b"),
+                Some("eth_call") => {
+                    assert_eq!(request["params"][0]["to"], json!(format!("{contract:#x}")));
+                    assert_eq!(request["params"][0]["data"], json!("0x8381f58a"));
+                    assert_eq!(request["params"][1], json!("latest"));
+                    json!(format!("0x{number:064x}"))
+                }
+                Some("eth_blockNumber") => json!(format!("0x{block:x}")),
                 method => panic!("unexpected RPC method {method:?}"),
             };
         }
@@ -77,7 +90,12 @@ async fn assert_response(client: &Client, url: &str, path: &str, status: StatusC
 
 #[tokio::test]
 async fn returns_decimal_json_strings() {
-    let url = start_mock_api(MockReply::Success).await;
+    let url = start_mock_api(MockReply::Success {
+        number: U256::MAX,
+        block: 123,
+        contract: Address::from_low_u64_be(1),
+    })
+    .await;
     let client = http_client();
     assert_response(
         &client,
@@ -88,6 +106,89 @@ async fn returns_decimal_json_strings() {
     )
     .await;
     assert_response(&client, &url, "/block", StatusCode::OK, json!("123")).await;
+}
+
+#[tokio::test]
+async fn routes_each_chain_to_its_own_rpc_and_preserves_default_routes() {
+    let mut counters = HashMap::new();
+    for (name, number, block) in [
+        ("ethereum", 1, 101),
+        ("bsc", 2, 202),
+        ("polygon", 3, 303),
+        ("tron", 4, 404),
+    ] {
+        let contract = Address::from_low_u64_be(number);
+        let counter = mock_counter(
+            MockReply::Success {
+                number: U256::from(number),
+                block,
+                contract,
+            },
+            contract,
+        )
+        .await;
+        counters.insert(name.to_owned(), counter);
+    }
+    counters.insert(
+        "unavailable".to_owned(),
+        mock_counter(MockReply::RpcError, Address::zero()).await,
+    );
+    let url = serve(routes::multi_router("bsc", counters).unwrap()).await;
+    let client = http_client();
+
+    for (name, number, block) in [
+        ("ethereum", "1", "101"),
+        ("bsc", "2", "202"),
+        ("polygon", "3", "303"),
+        ("tron", "4", "404"),
+    ] {
+        assert_response(
+            &client,
+            &url,
+            &format!("/chains/{name}/number"),
+            StatusCode::OK,
+            json!(number),
+        )
+        .await;
+        assert_response(
+            &client,
+            &url,
+            &format!("/chains/{name}/block"),
+            StatusCode::OK,
+            json!(block),
+        )
+        .await;
+    }
+    assert_response(&client, &url, "/number", StatusCode::OK, json!("2")).await;
+    assert_response(&client, &url, "/block", StatusCode::OK, json!("202")).await;
+    assert_response(
+        &client,
+        &url,
+        "/chains/missing/number",
+        StatusCode::NOT_FOUND,
+        json!({
+            "code": "chain_not_found", "message": "Requested chain is not configured"
+        }),
+    )
+    .await;
+    assert_response(
+        &client,
+        &url,
+        "/chains/unavailable/block",
+        StatusCode::BAD_GATEWAY,
+        json!({
+            "code": "rpc_error", "message": "Blockchain RPC request failed"
+        }),
+    )
+    .await;
+    assert_response(
+        &client,
+        &url,
+        "/chains/tron/block",
+        StatusCode::OK,
+        json!("404"),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -102,7 +203,9 @@ async fn returns_a_stable_502_for_rpc_errors() {
 
 #[tokio::test]
 async fn returns_a_stable_504_for_stalled_rpc_requests() {
-    let url = start_mock_api(MockReply::Stall).await;
+    let counter = mock_counter(MockReply::Stall, Address::from_low_u64_be(1)).await;
+    let counters = HashMap::from([("ethereum".to_owned(), counter)]);
+    let url = serve(routes::multi_router("ethereum", counters).unwrap()).await;
     let client = http_client();
     let body = json!({ "code": "rpc_timeout", "message": "Blockchain RPC request timed out" });
     tokio::join!(
@@ -113,7 +216,27 @@ async fn returns_a_stable_504_for_stalled_rpc_requests() {
             StatusCode::GATEWAY_TIMEOUT,
             body.clone()
         ),
-        assert_response(&client, &url, "/block", StatusCode::GATEWAY_TIMEOUT, body),
+        assert_response(
+            &client,
+            &url,
+            "/block",
+            StatusCode::GATEWAY_TIMEOUT,
+            body.clone()
+        ),
+        assert_response(
+            &client,
+            &url,
+            "/chains/ethereum/number",
+            StatusCode::GATEWAY_TIMEOUT,
+            body.clone()
+        ),
+        assert_response(
+            &client,
+            &url,
+            "/chains/ethereum/block",
+            StatusCode::GATEWAY_TIMEOUT,
+            body
+        ),
     );
 }
 

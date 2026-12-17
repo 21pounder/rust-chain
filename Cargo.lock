@@ -2637,6 +2637,7 @@ name = "rust-chain"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "bs58",
  "ethers",
  "reqwest",
  "serde",
