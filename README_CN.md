@@ -1,6 +1,6 @@
 # rust-chain
 
-> 基于 Rust、Axum 和 ethers-rs 构建的多链智能合约 HTTP 查询服务。
+> 基于 Rust、Axum 和 Alloy 构建的多链智能合约 HTTP 查询服务。
 
 [English Documentation](./README.md)
 
@@ -14,7 +14,7 @@
 |------|-----|------|
 | HTTP 服务 | **Axum 0.8** | 异步 Web 框架，类型安全路由 |
 | 异步运行时 | **Tokio** | 多线程异步执行器 |
-| 区块链交互 | **ethers-rs v2** | 以太坊 JSON-RPC 客户端 & ABI 绑定 |
+| 区块链交互 | **Alloy 2** | 以太坊 JSON-RPC 客户端 & ABI 绑定 |
 | 智能合约 | **Solidity ^0.8.20** | 链上 Counter 合约 |
 | 合约工具链 | **Foundry** | 编译、测试、部署 Solidity 合约 |
 | 错误处理 | **thiserror** | 自定义错误类型 |
@@ -40,7 +40,7 @@
        └───────┬──────────┘
                │
        ┌───────▼──────────────┐
-       │  ethers-rs Provider   │
+       │   Alloy Provider      │
        │  + ABI 代码生成        │
        └───────┬───────────────┘
                │
@@ -71,7 +71,7 @@
 
 ### 环境要求
 
-- [Rust](https://rustup.rs/)（edition 2024）
+- [Rust](https://rustup.rs/) 1.93 或更新版本（edition 2024）
 - [Foundry](https://book.getfoundry.sh/getting-started/installation)（智能合约开发工具链）
 
 ### 构建与运行
@@ -179,7 +179,7 @@ rust-chain/
 │   ├── main.rs          # 程序入口
 │   ├── config.rs        # 多链配置与地址解析
 │   ├── lib.rs           # 模块导出
-│   ├── counter.rs       # 合约封装（abigen! 绑定）
+│   ├── counter.rs       # 合约封装（sol! 绑定）
 │   ├── routes.rs        # HTTP 路由处理 + 错误类型
 │   └── counter.json     # 合约 ABI 定义
 ├── contracts/

@@ -1,11 +1,11 @@
-use std::{collections::HashMap, path::Path, process::Command, sync::Arc, time::Duration};
+use std::{collections::HashMap, path::Path, process::Command, time::Duration};
 
-use axum::{Json, Router, extract::State, routing::post};
-use ethers::{
-    providers::{Http, Middleware, Provider},
-    types::{Address, U256},
-    utils::Anvil,
+use alloy::{
+    node_bindings::Anvil,
+    primitives::{Address, U256},
+    providers::{Provider, RootProvider},
 };
+use axum::{Json, Router, extract::State, routing::post};
 use reqwest::{Client, StatusCode, header::CONTENT_TYPE};
 use rust_chain::{counter::Counter, routes};
 use serde_json::{Value, json};
@@ -18,6 +18,7 @@ enum MockReply {
         block: u64,
         contract: Address,
     },
+    EmptyContractResult,
     RpcError,
     Stall,
 }
@@ -34,13 +35,13 @@ async fn start_api(counter: Counter) -> String {
 }
 
 async fn start_mock_api(reply: MockReply) -> String {
-    start_api(mock_counter(reply, Address::from_low_u64_be(1)).await).await
+    start_api(mock_counter(reply, Address::with_last_byte(1)).await).await
 }
 
 async fn mock_counter(reply: MockReply, address: Address) -> Counter {
     let rpc_url = serve(Router::new().route("/", post(mock_rpc)).with_state(reply)).await;
-    let provider = Provider::<Http>::try_from(rpc_url.as_str()).unwrap();
-    Counter::new(Arc::new(provider), address)
+    let provider = RootProvider::new_http(rpc_url.parse().unwrap());
+    Counter::new(provider, address)
 }
 
 async fn mock_rpc(State(reply): State<MockReply>, Json(request): Json<Value>) -> Json<Value> {
@@ -54,7 +55,9 @@ async fn mock_rpc(State(reply): State<MockReply>, Json(request): Json<Value>) ->
             response["result"] = match request["method"].as_str() {
                 Some("eth_call") => {
                     assert_eq!(request["params"][0]["to"], json!(format!("{contract:#x}")));
-                    assert_eq!(request["params"][0]["data"], json!("0x8381f58a"));
+                    let transaction = &request["params"][0];
+                    let input = transaction.get("input").or_else(|| transaction.get("data"));
+                    assert_eq!(input, Some(&json!("0x8381f58a")));
                     assert_eq!(request["params"][1], json!("latest"));
                     json!(format!("0x{number:064x}"))
                 }
@@ -64,6 +67,10 @@ async fn mock_rpc(State(reply): State<MockReply>, Json(request): Json<Value>) ->
         }
         MockReply::RpcError => {
             response["error"] = json!({ "code": -32000, "message": "mock node failure" });
+        }
+        MockReply::EmptyContractResult => {
+            assert_eq!(request["method"], "eth_call");
+            response["result"] = json!("0x");
         }
         MockReply::Stall => std::future::pending::<()>().await,
     }
@@ -93,7 +100,7 @@ async fn returns_decimal_json_strings() {
     let url = start_mock_api(MockReply::Success {
         number: U256::MAX,
         block: 123,
-        contract: Address::from_low_u64_be(1),
+        contract: Address::with_last_byte(1),
     })
     .await;
     let client = http_client();
@@ -117,7 +124,7 @@ async fn routes_each_chain_to_its_own_rpc_and_preserves_default_routes() {
         ("polygon", 3, 303),
         ("tron", 4, 404),
     ] {
-        let contract = Address::from_low_u64_be(number);
+        let contract = Address::with_last_byte(number);
         let counter = mock_counter(
             MockReply::Success {
                 number: U256::from(number),
@@ -131,7 +138,7 @@ async fn routes_each_chain_to_its_own_rpc_and_preserves_default_routes() {
     }
     counters.insert(
         "unavailable".to_owned(),
-        mock_counter(MockReply::RpcError, Address::zero()).await,
+        mock_counter(MockReply::RpcError, Address::ZERO).await,
     );
     let url = serve(routes::multi_router("bsc", counters).unwrap()).await;
     let client = http_client();
@@ -202,8 +209,21 @@ async fn returns_a_stable_502_for_rpc_errors() {
 }
 
 #[tokio::test]
+async fn returns_502_for_an_empty_contract_result() {
+    let url = start_mock_api(MockReply::EmptyContractResult).await;
+    assert_response(
+        &http_client(),
+        &url,
+        "/number",
+        StatusCode::BAD_GATEWAY,
+        json!({ "code": "rpc_error", "message": "Blockchain RPC request failed" }),
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn returns_a_stable_504_for_stalled_rpc_requests() {
-    let counter = mock_counter(MockReply::Stall, Address::from_low_u64_be(1)).await;
+    let counter = mock_counter(MockReply::Stall, Address::with_last_byte(1)).await;
     let counters = HashMap::from([("ethereum".to_owned(), counter)]);
     let url = serve(routes::multi_router("ethereum", counters).unwrap()).await;
     let client = http_client();
@@ -244,7 +264,7 @@ async fn returns_a_stable_504_for_stalled_rpc_requests() {
 #[ignore = "requires Foundry's anvil and forge on PATH"]
 async fn serves_deployed_counter_state_on_anvil() {
     let anvil = Anvil::new().spawn();
-    let rpc_url = format!("http://127.0.0.1:{}", anvil.port());
+    let rpc_url = anvil.endpoint_url();
     let sender = format!("{:#x}", anvil.addresses()[0]);
     let output = Command::new("forge")
         .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("contracts"))
@@ -252,7 +272,7 @@ async fn serves_deployed_counter_state_on_anvil() {
             "create",
             "src/Counter.sol:Counter",
             "--rpc-url",
-            &rpc_url,
+            rpc_url.as_str(),
             "--from",
             &sender,
             "--unlocked",
@@ -269,15 +289,15 @@ async fn serves_deployed_counter_state_on_anvil() {
     );
     let deployment: Value = serde_json::from_slice(&output.stdout).unwrap();
     let address = serde_json::from_value(deployment["deployedTo"].clone()).unwrap();
-    let provider = Arc::new(Provider::<Http>::try_from(rpc_url.as_str()).unwrap());
+    let provider = RootProvider::new_http(rpc_url);
     let counter = Counter::new(provider.clone(), address);
     let url = start_api(counter.clone()).await;
     let client = http_client();
 
     assert_response(&client, &url, "/number", StatusCode::OK, json!("0")).await;
     let increment = counter.contract.increment().from(anvil.addresses()[0]);
-    let receipt = increment.send().await.unwrap().await.unwrap().unwrap();
-    assert_eq!(receipt.status.unwrap().as_u64(), 1);
+    let receipt = increment.send().await.unwrap().get_receipt().await.unwrap();
+    assert!(receipt.status());
 
     assert_response(&client, &url, "/number", StatusCode::OK, json!("1")).await;
     let latest_block = provider.get_block_number().await.unwrap();

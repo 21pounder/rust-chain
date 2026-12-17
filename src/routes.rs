@@ -1,15 +1,12 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
+use alloy::{contract, transports::TransportError};
 use axum::{
     Extension, Json, Router,
     extract::Path,
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::get,
-};
-use ethers::{
-    contract::ContractError,
-    providers::{Http, Provider, ProviderError},
 };
 use serde_json::json;
 use thiserror::Error;
@@ -44,9 +41,9 @@ pub fn multi_router(
 #[derive(Debug, Error)]
 pub enum ApiError {
     #[error("contract query failed: {0}")]
-    ContractError(#[from] ContractError<Provider<Http>>),
+    ContractError(#[from] contract::Error),
     #[error("provider query failed: {0}")]
-    ProviderError(#[from] ProviderError),
+    ProviderError(#[from] TransportError),
     #[error("RPC request timed out: {0}")]
     Timeout(#[from] Elapsed),
     #[error("chain not configured")]

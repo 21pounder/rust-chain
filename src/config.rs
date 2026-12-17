@@ -1,12 +1,12 @@
-use std::{collections::HashMap, env, fs, net::SocketAddr, sync::Arc};
+use std::{collections::HashMap, env, fs, net::SocketAddr};
 
-use ethers::{
-    providers::{Http, Provider},
-    types::Address,
-    utils::hex,
+use alloy::{
+    primitives::{Address, hex},
+    providers::RootProvider,
 };
 use rust_chain::counter::Counter;
 use serde::Deserialize;
+use url::Url;
 
 const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:3000";
 
@@ -35,12 +35,14 @@ impl ChainConfig {
                 .map_err(|error| format!("Invalid CONTRACT_ADDRESS: {error}"))?,
             AddressFormat::Tron => parse_tron_address(&self.contract_address)?,
         };
-        let provider = Provider::<Http>::try_from(self.rpc_url.as_str())
+        let rpc_url = self
+            .rpc_url
+            .parse::<Url>()
             .map_err(|error| format!("Invalid RPC_URL: {error}"))?;
-        if !matches!(provider.url().scheme(), "http" | "https") {
+        if !matches!(rpc_url.scheme(), "http" | "https") {
             return Err("RPC_URL must use HTTP or HTTPS".into());
         }
-        Ok(Counter::new(Arc::new(provider), address))
+        Ok(Counter::new(RootProvider::new_http(rpc_url), address))
     }
 }
 
@@ -151,6 +153,7 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy::{providers::Provider, transports::http::Http};
 
     #[test]
     fn converts_tron_addresses_to_evm_addresses() {
@@ -207,17 +210,27 @@ mod tests {
         .unwrap();
         let counters = config.build_counters().unwrap();
         assert_eq!(
-            counters["ethereum"].contract.address(),
-            Address::from_low_u64_be(1)
+            *counters["ethereum"].contract.address(),
+            Address::with_last_byte(1)
         );
         assert_eq!(
-            counters["tron"].contract.address(),
+            *counters["tron"].contract.address(),
             "0x5cbdd86a2fa8dc4bddd8a8f69dba48572eec07fb"
                 .parse::<Address>()
                 .unwrap()
         );
-        assert_eq!(counters["ethereum"].client.url().port(), Some(8545));
-        assert_eq!(counters["tron"].client.url().port(), Some(8546));
-        assert_eq!(counters["tron"].client.url().path(), "/jsonrpc");
+        for (name, url) in [
+            ("ethereum", "http://127.0.0.1:8545/"),
+            ("tron", "http://127.0.0.1:8546/jsonrpc"),
+        ] {
+            let http = counters[name]
+                .client
+                .client()
+                .transport()
+                .as_any()
+                .downcast_ref::<Http<reqwest::Client>>()
+                .unwrap();
+            assert_eq!(http.url(), url);
+        }
     }
 }
