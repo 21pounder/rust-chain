@@ -1,12 +1,12 @@
 # rust-chain
 
-> 基于 Rust 构建的以太坊智能合约 HTTP API 服务，使用 Axum 和 ethers-rs 实现链上数据交互。
+> 基于 Rust、Axum 和 ethers-rs 构建的多链智能合约 HTTP 查询服务。
 
 [English Documentation](./README.md)
 
 ## 项目简介
 
-**rust-chain** 提供轻量级 RESTful API，用于读取以太坊 Counter 智能合约的链上状态。展示了如何使用 Rust 异步生态将传统 Web 服务与区块链数据桥接。
+**rust-chain** 提供轻量级 RESTful API，可配置以太坊、BNB Smart Chain、Polygon PoS 和支持兼容 JSON-RPC 的 TRON 网络，读取各网络的 Counter 合约状态及最新区块高度。
 
 ## 技术栈
 
@@ -54,13 +54,16 @@
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| `GET` | `/number` | 返回智能合约中的当前计数值 |
-| `GET` | `/block` | 返回当前连接链的最新区块号 |
+| `GET` | `/number` | 返回默认链的 Counter 计数值 |
+| `GET` | `/block` | 返回默认链的最新区块号 |
+| `GET` | `/chains/{chain}/number` | 返回指定链的 Counter 计数值 |
+| `GET` | `/chains/{chain}/block` | 返回指定链的最新区块号 |
 
-两个接口均以 JSON 字符串返回十进制数值。每次 RPC 查询最多等待 5 秒。失败时返回包含 `code` 和 `message` 字段的 JSON 对象。
+以上接口均以 JSON 字符串返回十进制数值。每次 RPC 查询最多等待 5 秒。失败时返回包含 `code` 和 `message` 字段的 JSON 对象。
 
 | HTTP 状态 | 错误码 | 触发条件 |
 |-----------|--------|----------|
+| `404 Not Found` | `chain_not_found` | 查询的网络未配置 |
 | `502 Bad Gateway` | `rpc_error` | RPC 请求或合约查询失败 |
 | `504 Gateway Timeout` | `rpc_timeout` | RPC 查询超过等待时间 |
 
@@ -85,6 +88,49 @@ export CONTRACT_ADDRESS='<已部署的合约地址>'
 # export LISTEN_ADDR=127.0.0.1:8080
 cargo run
 ```
+
+### 多链配置
+
+创建本地文件 `.env.chains.json`，将示例中的 RPC URL 和合约地址替换成自己的配置。每个地址必须是对应链上已部署的 Counter 合约地址。
+
+```json
+{
+  "default_chain": "ethereum",
+  "chains": {
+    "ethereum": {
+      "rpc_url": "<ethereum-http-rpc-url>",
+      "contract_address": "<ethereum-counter-address>"
+    },
+    "bsc": {
+      "rpc_url": "<bsc-http-rpc-url>",
+      "contract_address": "<bsc-counter-address>"
+    },
+    "polygon": {
+      "rpc_url": "<polygon-http-rpc-url>",
+      "contract_address": "<polygon-counter-address>"
+    },
+    "tron": {
+      "rpc_url": "<tron-json-rpc-url>",
+      "contract_address": "<tron-counter-address>",
+      "address_format": "tron"
+    }
+  }
+}
+```
+
+使用 PowerShell 启动并查询不同网络。
+
+```powershell
+$env:CHAINS_CONFIG_FILE = '.env.chains.json'
+cargo run --locked
+# 在另一个终端查询
+curl.exe http://127.0.0.1:3000/chains/bsc/number
+curl.exe http://127.0.0.1:3000/chains/polygon/block
+```
+
+`CHAINS_CONFIG_FILE` 优先于单链环境变量。原有接口查询 `default_chain`，单链配置模式下链名为 `default`。链名区分大小写，允许英文字母、数字、连字符和下划线。
+
+默认地址格式为 `evm`（20 字节十六进制地址）。TRON 需设置 `address_format` 为 `tron`，并配置支持 `eth_call` 和 `eth_blockNumber` 的 JSON-RPC 端点。服务接受有效的 Base58Check、以 `41` 为前缀的 21 字节地址及 20 字节地址，并统一转换为 RPC 使用的形式。[TRON 地址编码](https://developers.tron.network/docs/encoding) · [TRON JSON-RPC](https://developers.tron.network/reference/json-rpc-api-overview)
 
 ### API 集成测试
 
@@ -127,6 +173,7 @@ cd contracts && forge script script/Counter.s.sol --rpc-url http://127.0.0.1:854
 rust-chain/
 ├── src/
 │   ├── main.rs          # 程序入口
+│   ├── config.rs        # 多链配置与地址解析
 │   ├── lib.rs           # 模块导出
 │   ├── counter.rs       # 合约封装（abigen! 绑定）
 │   ├── routes.rs        # HTTP 路由处理 + 错误类型

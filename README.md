@@ -1,12 +1,12 @@
 # rust-chain
 
-> A Rust HTTP API service for interacting with Ethereum smart contracts, built with Axum and ethers-rs.
+> A Rust HTTP API service for querying Counter smart contracts across Ethereum-compatible networks, built with Axum and ethers-rs.
 
 [中文文档](./README_CN.md)
 
 ## Overview
 
-**rust-chain** provides a lightweight RESTful API that reads on-chain state from an Ethereum Counter smart contract. It demonstrates how to bridge traditional web services with blockchain data using Rust's async ecosystem.
+**rust-chain** provides a lightweight RESTful API that reads Counter contract state and block heights across configured networks, including Ethereum, BNB Smart Chain, Polygon PoS and TRON-compatible JSON-RPC.
 
 ## Tech Stack
 
@@ -54,13 +54,16 @@
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `GET` | `/number` | Returns the current counter value from the smart contract |
-| `GET` | `/block` | Returns the latest block number from the connected chain |
+| `GET` | `/number` | Returns the counter value on the default chain |
+| `GET` | `/block` | Returns the latest block number on the default chain |
+| `GET` | `/chains/{chain}/number` | Returns the counter value on the named chain |
+| `GET` | `/chains/{chain}/block` | Returns the latest block number on the named chain |
 
-Both endpoints return decimal values as JSON strings. Each RPC query has a five-second deadline. Errors return a JSON object with `code` and `message` fields.
+All four endpoints return decimal values as JSON strings. Each RPC query has a five-second deadline. Errors return a JSON object with `code` and `message` fields.
 
 | HTTP status | Error code | Condition |
 |-------------|------------|-----------|
+| `404 Not Found` | `chain_not_found` | The requested chain name is absent from the configuration |
 | `502 Bad Gateway` | `rpc_error` | The RPC request or contract query failed |
 | `504 Gateway Timeout` | `rpc_timeout` | The RPC query exceeded the deadline |
 
@@ -85,6 +88,46 @@ export CONTRACT_ADDRESS='<deployed-counter-address>'
 # export LISTEN_ADDR=127.0.0.1:8080
 cargo run
 ```
+
+### Multi-chain configuration
+
+Create a local file named `.env.chains.json` and replace the placeholder RPC URLs and addresses with your own. Every address must point to a Counter contract deployed on its corresponding chain.
+
+```json
+{
+  "default_chain": "ethereum",
+  "chains": {
+    "ethereum": {
+      "rpc_url": "<ethereum-http-rpc-url>",
+      "contract_address": "<ethereum-counter-address>"
+    },
+    "bsc": {
+      "rpc_url": "<bsc-http-rpc-url>",
+      "contract_address": "<bsc-counter-address>"
+    },
+    "polygon": {
+      "rpc_url": "<polygon-http-rpc-url>",
+      "contract_address": "<polygon-counter-address>"
+    },
+    "tron": {
+      "rpc_url": "<tron-json-rpc-url>",
+      "contract_address": "<tron-counter-address>",
+      "address_format": "tron"
+    }
+  }
+}
+```
+
+```bash
+export CHAINS_CONFIG_FILE=.env.chains.json
+cargo run --locked
+curl http://127.0.0.1:3000/chains/bsc/number
+curl http://127.0.0.1:3000/chains/polygon/block
+```
+
+`CHAINS_CONFIG_FILE` takes precedence over the single-chain environment variables. The existing endpoints query `default_chain`. In single-chain mode, the named chain is `default`. Chain names are case-sensitive and allow ASCII letters, digits, hyphens and underscores.
+
+The default address format is `evm` (20-byte hexadecimal). For TRON, set `address_format` to `tron` and supply a TRON JSON-RPC endpoint supporting `eth_call` and `eth_blockNumber`. The service converts valid Base58Check and 21-byte `41`-prefixed addresses into 20-byte addresses and also accepts the 20-byte form. [TRON address encoding](https://developers.tron.network/docs/encoding) · [TRON JSON-RPC](https://developers.tron.network/reference/json-rpc-api-overview)
 
 ### API Integration Tests
 
@@ -127,6 +170,7 @@ cd contracts && forge script script/Counter.s.sol --rpc-url http://127.0.0.1:854
 rust-chain/
 ├── src/
 │   ├── main.rs          # Entry point
+│   ├── config.rs        # Network configuration and address parsing
 │   ├── lib.rs           # Module exports
 │   ├── counter.rs       # Contract wrapper (abigen! bindings)
 │   ├── routes.rs        # Axum HTTP handlers + error types
