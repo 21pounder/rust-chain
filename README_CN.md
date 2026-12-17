@@ -144,6 +144,10 @@ cargo test --locked --test api serves_deployed_counter_state_on_anvil -- --ignor
 
 Anvil 测试需要在 `PATH` 中提供 `anvil` 和 `forge`。测试会启动独立的本地节点，并使用 Anvil 内置账户。
 
+### 持续集成
+
+[CI 工作流](.github/workflows/ci.yml) 在创建或更新 PR、向 `main` 推送时自动运行，也可以在 GitHub Actions 页面手动触发。它使用 Rust 1.93.0 执行格式检查、Clippy、构建以及模拟 RPC 和 Anvil 测试，并通过 Foundry 检查合约格式、编译合约和运行测试。测试使用本地网络，无需 RPC 凭证。
+
 ### 智能合约开发
 
 ```bash

@@ -141,6 +141,10 @@ cargo test --locked --test api serves_deployed_counter_state_on_anvil -- --ignor
 
 The Anvil test requires `anvil` and `forge` on `PATH`. It starts its own local node and uses one of Anvil's built-in accounts.
 
+### Continuous Integration
+
+The [CI workflow](.github/workflows/ci.yml) runs on pull requests, pushes to `main`, and manual runs from the GitHub Actions tab. It builds the project using Rust 1.93.0, checks Rust formatting and Clippy, and runs the mock RPC and Anvil tests. Foundry checks Solidity formatting, builds the contracts, and runs the contract tests. Both jobs use local test networks and require no RPC credentials.
+
 ### Smart Contract Development
 
 ```bash
