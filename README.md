@@ -1,6 +1,6 @@
 # rust-chain
 
-> A Rust HTTP API service for querying Counter smart contracts across Ethereum-compatible networks, built with Axum and ethers-rs.
+> A Rust HTTP API service for querying Counter smart contracts across Ethereum-compatible networks, built with Axum and Alloy.
 
 [中文文档](./README_CN.md)
 
@@ -14,7 +14,7 @@
 |-------|-----------|---------|
 | HTTP Server | **Axum 0.8** | Async web framework with type-safe routing |
 | Async Runtime | **Tokio** | Multi-threaded async executor |
-| Blockchain | **ethers-rs v2** | Ethereum JSON-RPC client & ABI bindings |
+| Blockchain | **Alloy 2** | Ethereum JSON-RPC client & ABI bindings |
 | Smart Contract | **Solidity ^0.8.20** | On-chain Counter contract |
 | Contract Tooling | **Foundry** | Build, test & deploy Solidity contracts |
 | Error Handling | **thiserror** | Ergonomic custom error types |
@@ -40,7 +40,7 @@
        └───────┬──────────┘
                │
        ┌───────▼──────────────┐
-       │  ethers-rs Provider   │
+       │   Alloy Provider      │
        │  + ABI Code Gen       │
        └───────┬───────────────┘
                │
@@ -71,7 +71,7 @@ All four endpoints return decimal values as JSON strings. Each RPC query has a f
 
 ### Prerequisites
 
-- [Rust](https://rustup.rs/) (edition 2024)
+- [Rust](https://rustup.rs/) 1.93 or newer (edition 2024)
 - [Foundry](https://book.getfoundry.sh/getting-started/installation) (for smart contract development)
 
 ### Build & Run
@@ -176,7 +176,7 @@ rust-chain/
 │   ├── main.rs          # Entry point
 │   ├── config.rs        # Network configuration and address parsing
 │   ├── lib.rs           # Module exports
-│   ├── counter.rs       # Contract wrapper (abigen! bindings)
+│   ├── counter.rs       # Contract wrapper (sol! bindings)
 │   ├── routes.rs        # Axum HTTP handlers + error types
 │   └── counter.json     # Contract ABI definition
 ├── contracts/
