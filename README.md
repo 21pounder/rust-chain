@@ -59,13 +59,13 @@
 | `GET` | `/chains/{chain}/number` | Returns the counter value on the named chain |
 | `GET` | `/chains/{chain}/block` | Returns the latest block number on the named chain |
 
-All four endpoints return decimal values as JSON strings. Each RPC query has a five-second deadline. Errors return a JSON object with `code` and `message` fields.
+All four endpoints return decimal values as JSON strings. Each query has a five-second deadline across all RPC attempts. Errors return a JSON object with `code` and `message` fields.
 
 | HTTP status | Error code | Condition |
 |-------------|------------|-----------|
 | `404 Not Found` | `chain_not_found` | The requested chain name is absent from the configuration |
-| `502 Bad Gateway` | `rpc_error` | The RPC request or contract query failed |
-| `504 Gateway Timeout` | `rpc_timeout` | The RPC query exceeded the deadline |
+| `502 Bad Gateway` | `rpc_error` | All RPC attempts failed without timing out |
+| `504 Gateway Timeout` | `rpc_timeout` | No attempt succeeded and at least one timed out, or the query deadline was reached |
 
 ## Getting Started
 
@@ -98,7 +98,7 @@ Create a local file named `.env.chains.json` and replace the placeholder RPC URL
   "default_chain": "ethereum",
   "chains": {
     "ethereum": {
-      "rpc_url": "<ethereum-http-rpc-url>",
+      "rpc_urls": ["<primary-ethereum-http-rpc-url>", "<backup-ethereum-http-rpc-url>"],
       "contract_address": "<ethereum-counter-address>"
     },
     "bsc": {
@@ -128,6 +128,12 @@ curl http://127.0.0.1:3000/chains/polygon/block
 `CHAINS_CONFIG_FILE` takes precedence over the single-chain environment variables. The existing endpoints query `default_chain`. In single-chain mode, the named chain is `default`. Chain names are case-sensitive and allow ASCII letters, digits, hyphens and underscores.
 
 The default address format is `evm` (20-byte hexadecimal). For TRON, set `address_format` to `tron` and supply a TRON JSON-RPC endpoint supporting `eth_call` and `eth_blockNumber`. The service converts valid Base58Check and 21-byte `41`-prefixed addresses into 20-byte addresses and also accepts the 20-byte form. [TRON address encoding](https://developers.tron.network/docs/encoding) · [TRON JSON-RPC](https://developers.tron.network/reference/json-rpc-api-overview)
+
+### RPC failover
+
+For each chain, configure either a single `rpc_url` or a non-empty `rpc_urls` array of HTTP(S) URLs, listed in priority order. All URLs in an array must serve the same network and deployed contract. The single-chain `RPC_URL` environment variable remains supported.
+
+Each read starts with the primary endpoint. If an RPC request fails, returns an invalid contract result, or times out, the service tries the next endpoint. Each endpoint is attempted at most once per query, with the remaining five-second budget divided among the remaining endpoints. A successful response ends the query immediately. The next request starts with the primary endpoint again. Failover is independent for each configured chain.
 
 ### API Integration Tests
 

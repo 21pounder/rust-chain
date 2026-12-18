@@ -19,6 +19,7 @@ enum MockReply {
         contract: Address,
     },
     EmptyContractResult,
+    HttpError,
     RpcError,
     Stall,
 }
@@ -39,12 +40,18 @@ async fn start_mock_api(reply: MockReply) -> String {
 }
 
 async fn mock_counter(reply: MockReply, address: Address) -> Counter {
-    let rpc_url = serve(Router::new().route("/", post(mock_rpc)).with_state(reply)).await;
-    let provider = RootProvider::new_http(rpc_url.parse().unwrap());
-    Counter::new(provider, address)
+    Counter::new(mock_provider(reply).await, address)
 }
 
-async fn mock_rpc(State(reply): State<MockReply>, Json(request): Json<Value>) -> Json<Value> {
+async fn mock_provider(reply: MockReply) -> RootProvider {
+    let rpc_url = serve(Router::new().route("/", post(mock_rpc)).with_state(reply)).await;
+    RootProvider::new_http(rpc_url.parse().unwrap())
+}
+
+async fn mock_rpc(
+    State(reply): State<MockReply>,
+    Json(request): Json<Value>,
+) -> Result<Json<Value>, StatusCode> {
     let mut response = json!({ "jsonrpc": "2.0", "id": request["id"] });
     match reply {
         MockReply::Success {
@@ -68,13 +75,14 @@ async fn mock_rpc(State(reply): State<MockReply>, Json(request): Json<Value>) ->
         MockReply::RpcError => {
             response["error"] = json!({ "code": -32000, "message": "mock node failure" });
         }
+        MockReply::HttpError => return Err(StatusCode::SERVICE_UNAVAILABLE),
         MockReply::EmptyContractResult => {
             assert_eq!(request["method"], "eth_call");
             response["result"] = json!("0x");
         }
         MockReply::Stall => std::future::pending::<()>().await,
     }
-    Json(response)
+    Ok(Json(response))
 }
 
 fn http_client() -> Client {
@@ -93,6 +101,152 @@ async fn assert_response(client: &Client, url: &str, path: &str, status: StatusC
         "{path}"
     );
     assert_eq!(response.json::<Value>().await.unwrap(), body, "{path}");
+}
+
+#[tokio::test]
+async fn uses_primary_rpc_when_available() {
+    let contract = Address::with_last_byte(1);
+    let primary = mock_counter(
+        MockReply::Success {
+            number: U256::from(10),
+            block: 100,
+            contract,
+        },
+        contract,
+    )
+    .await;
+    let backup = mock_provider(MockReply::Success {
+        number: U256::from(20),
+        block: 200,
+        contract,
+    })
+    .await;
+    let url = start_api(primary.with_fallbacks(vec![backup])).await;
+    let client = http_client();
+    assert_response(&client, &url, "/number", StatusCode::OK, json!("10")).await;
+    assert_response(&client, &url, "/block", StatusCode::OK, json!("100")).await;
+}
+
+#[tokio::test]
+async fn fails_over_across_multiple_rpc_endpoints() {
+    let contract = Address::with_last_byte(1);
+    let counter = mock_counter(MockReply::HttpError, contract)
+        .await
+        .with_fallbacks(vec![
+            mock_provider(MockReply::RpcError).await,
+            mock_provider(MockReply::Success {
+                number: U256::from(42),
+                block: 123,
+                contract,
+            })
+            .await,
+        ]);
+    let url = serve(
+        routes::multi_router(
+            "ethereum",
+            HashMap::from([("ethereum".to_owned(), counter)]),
+        )
+        .unwrap(),
+    )
+    .await;
+    let client = http_client();
+    for path in ["/number", "/chains/ethereum/number"] {
+        assert_response(&client, &url, path, StatusCode::OK, json!("42")).await;
+    }
+    for path in ["/block", "/chains/ethereum/block"] {
+        assert_response(&client, &url, path, StatusCode::OK, json!("123")).await;
+    }
+}
+
+#[tokio::test]
+async fn fails_over_when_primary_rpc_stalls() {
+    let contract = Address::with_last_byte(1);
+    let counter = mock_counter(MockReply::Stall, contract)
+        .await
+        .with_fallbacks(vec![
+            mock_provider(MockReply::Success {
+                number: U256::from(42),
+                block: 123,
+                contract,
+            })
+            .await,
+        ]);
+    let url = start_api(counter).await;
+    let client = http_client();
+    let started = tokio::time::Instant::now();
+    tokio::join!(
+        assert_response(&client, &url, "/number", StatusCode::OK, json!("42")),
+        assert_response(&client, &url, "/block", StatusCode::OK, json!("123")),
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn fails_over_when_contract_result_is_invalid() {
+    let contract = Address::with_last_byte(1);
+    let counter = mock_counter(MockReply::EmptyContractResult, contract)
+        .await
+        .with_fallbacks(vec![
+            mock_provider(MockReply::Success {
+                number: U256::from(42),
+                block: 123,
+                contract,
+            })
+            .await,
+        ]);
+    let url = start_api(counter).await;
+    assert_response(&http_client(), &url, "/number", StatusCode::OK, json!("42")).await;
+}
+
+#[tokio::test]
+async fn returns_bad_gateway_when_all_rpc_endpoints_fail() {
+    let counter = mock_counter(MockReply::RpcError, Address::with_last_byte(1))
+        .await
+        .with_fallbacks(vec![mock_provider(MockReply::RpcError).await]);
+    let url = start_api(counter).await;
+    let client = http_client();
+    let body = json!({ "code": "rpc_error", "message": "Blockchain RPC request failed" });
+    for path in ["/number", "/block"] {
+        assert_response(&client, &url, path, StatusCode::BAD_GATEWAY, body.clone()).await;
+    }
+}
+
+#[tokio::test]
+async fn keeps_one_deadline_when_all_rpc_endpoints_stall() {
+    let counter = mock_counter(MockReply::Stall, Address::with_last_byte(1))
+        .await
+        .with_fallbacks(vec![mock_provider(MockReply::Stall).await]);
+    let url = start_api(counter).await;
+    let client = http_client();
+    let started = tokio::time::Instant::now();
+    let body = json!({ "code": "rpc_timeout", "message": "Blockchain RPC request timed out" });
+    tokio::join!(
+        assert_response(
+            &client,
+            &url,
+            "/number",
+            StatusCode::GATEWAY_TIMEOUT,
+            body.clone()
+        ),
+        assert_response(&client, &url, "/block", StatusCode::GATEWAY_TIMEOUT, body),
+    );
+    assert!(started.elapsed() < Duration::from_secs(7));
+}
+
+#[tokio::test]
+async fn returns_gateway_timeout_when_a_stalled_attempt_is_followed_by_an_rpc_error() {
+    let counter = mock_counter(MockReply::Stall, Address::with_last_byte(1))
+        .await
+        .with_fallbacks(vec![mock_provider(MockReply::RpcError).await]);
+    let url = start_api(counter).await;
+    assert_response(
+        &http_client(),
+        &url,
+        "/block",
+        StatusCode::GATEWAY_TIMEOUT,
+        json!({ "code": "rpc_timeout", "message": "Blockchain RPC request timed out" }),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -305,6 +459,27 @@ async fn serves_deployed_counter_state_on_anvil() {
     assert_response(
         &client,
         &url,
+        "/block",
+        StatusCode::OK,
+        json!(latest_block.to_string()),
+    )
+    .await;
+
+    let fallback_counter = mock_counter(MockReply::HttpError, address)
+        .await
+        .with_fallbacks(vec![provider]);
+    let fallback_url = start_api(fallback_counter).await;
+    assert_response(
+        &client,
+        &fallback_url,
+        "/number",
+        StatusCode::OK,
+        json!("1"),
+    )
+    .await;
+    assert_response(
+        &client,
+        &fallback_url,
         "/block",
         StatusCode::OK,
         json!(latest_block.to_string()),

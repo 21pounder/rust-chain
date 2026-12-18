@@ -59,13 +59,13 @@
 | `GET` | `/chains/{chain}/number` | 返回指定链的 Counter 计数值 |
 | `GET` | `/chains/{chain}/block` | 返回指定链的最新区块号 |
 
-以上接口均以 JSON 字符串返回十进制数值。每次 RPC 查询最多等待 5 秒。失败时返回包含 `code` 和 `message` 字段的 JSON 对象。
+以上接口均以 JSON 字符串返回十进制数值。每次查询的所有 RPC 尝试共享 5 秒总等待时间。失败时返回包含 `code` 和 `message` 字段的 JSON 对象。
 
 | HTTP 状态 | 错误码 | 触发条件 |
 |-----------|--------|----------|
 | `404 Not Found` | `chain_not_found` | 查询的网络未配置 |
-| `502 Bad Gateway` | `rpc_error` | RPC 请求或合约查询失败 |
-| `504 Gateway Timeout` | `rpc_timeout` | RPC 查询超过等待时间 |
+| `502 Bad Gateway` | `rpc_error` | 所有 RPC 尝试均失败且无超时 |
+| `504 Gateway Timeout` | `rpc_timeout` | 无成功响应且至少一次尝试超时，或查询达到总等待时间 |
 
 ## 快速开始
 
@@ -98,7 +98,7 @@ cargo run
   "default_chain": "ethereum",
   "chains": {
     "ethereum": {
-      "rpc_url": "<ethereum-http-rpc-url>",
+      "rpc_urls": ["<primary-ethereum-http-rpc-url>", "<backup-ethereum-http-rpc-url>"],
       "contract_address": "<ethereum-counter-address>"
     },
     "bsc": {
@@ -131,6 +131,12 @@ curl.exe http://127.0.0.1:3000/chains/polygon/block
 `CHAINS_CONFIG_FILE` 优先于单链环境变量。原有接口查询 `default_chain`，单链配置模式下链名为 `default`。链名区分大小写，允许英文字母、数字、连字符和下划线。
 
 默认地址格式为 `evm`（20 字节十六进制地址）。TRON 需设置 `address_format` 为 `tron`，并配置支持 `eth_call` 和 `eth_blockNumber` 的 JSON-RPC 端点。服务接受有效的 Base58Check、以 `41` 为前缀的 21 字节地址及 20 字节地址，并统一转换为 RPC 使用的形式。[TRON 地址编码](https://developers.tron.network/docs/encoding) · [TRON JSON-RPC](https://developers.tron.network/reference/json-rpc-api-overview)
+
+### RPC 故障切换
+
+每条链可以配置单个 `rpc_url`，或者使用非空的 `rpc_urls` 数组按优先级配置多个 HTTP(S) 节点。数组内所有节点须属于同一网络，并能查询对应的已部署合约。单链环境变量 `RPC_URL` 仍然适用。
+
+每次读取从主节点开始，遇到 RPC 错误、合约返回结果无效或超时时，自动尝试下一个节点。每个节点在同一次查询中最多尝试一次，剩余节点平分 5 秒总等待时间中的剩余时间。收到成功响应后立即结束查询，下一次请求仍从主节点开始。各链的故障切换独立进行。
 
 ### API 集成测试
 
