@@ -20,7 +20,8 @@ enum AddressFormat {
 
 #[derive(Deserialize)]
 struct ChainConfig {
-    rpc_url: String,
+    rpc_url: Option<String>,
+    rpc_urls: Option<Vec<String>>,
     contract_address: String,
     #[serde(default)]
     address_format: AddressFormat,
@@ -35,14 +36,27 @@ impl ChainConfig {
                 .map_err(|error| format!("Invalid CONTRACT_ADDRESS: {error}"))?,
             AddressFormat::Tron => parse_tron_address(&self.contract_address)?,
         };
-        let rpc_url = self
-            .rpc_url
-            .parse::<Url>()
-            .map_err(|error| format!("Invalid RPC_URL: {error}"))?;
-        if !matches!(rpc_url.scheme(), "http" | "https") {
-            return Err("RPC_URL must use HTTP or HTTPS".into());
-        }
-        Ok(Counter::new(RootProvider::new_http(rpc_url), address))
+        let urls = match (&self.rpc_url, &self.rpc_urls) {
+            (Some(url), None) => std::slice::from_ref(url),
+            (None, Some(urls)) if !urls.is_empty() => urls.as_slice(),
+            _ => return Err("Specify either rpc_url or a non-empty rpc_urls array".into()),
+        };
+        let mut providers = urls
+            .iter()
+            .enumerate()
+            .map(|(index, url)| {
+                let url = url
+                    .parse::<Url>()
+                    .map_err(|error| format!("Invalid RPC URL #{}: {error}", index + 1))?;
+                if !matches!(url.scheme(), "http" | "https") {
+                    return Err(format!("RPC URL #{} must use HTTP or HTTPS", index + 1));
+                }
+                Ok(RootProvider::new_http(url))
+            })
+            .collect::<Result<Vec<_>, String>>()?
+            .into_iter();
+        let primary = providers.next().expect("at least one RPC URL is required");
+        Ok(Counter::new(primary, address).with_fallbacks(providers.collect()))
     }
 }
 
@@ -93,7 +107,8 @@ impl ChainsConfig {
                     chains: HashMap::from([(
                         "default".into(),
                         ChainConfig {
-                            rpc_url,
+                            rpc_url: Some(rpc_url),
+                            rpc_urls: None,
                             contract_address,
                             address_format: AddressFormat::Evm,
                         },
@@ -190,13 +205,35 @@ mod tests {
     }
 
     #[test]
+    fn validates_rpc_url_configuration() {
+        for rpc_fields in [
+            r#""rpc_urls":[]"#,
+            r#""rpc_url":"http://localhost:8545","rpc_urls":["http://localhost:8546"]"#,
+            r#""rpc_urls":["http://localhost:8545","ws://localhost:8546"]"#,
+            r#""rpc_urls":["http://localhost:8545","invalid"]"#,
+            r#""rpc_url":"invalid""#,
+        ] {
+            let config: ChainConfig = serde_json::from_str(&format!(
+                r#"{{{rpc_fields},"contract_address":"0x0000000000000000000000000000000000000001"}}"#
+            ))
+            .unwrap();
+            assert!(config.build_counter().is_err(), "{rpc_fields}");
+        }
+        let config: ChainConfig = serde_json::from_str(
+            r#"{"contract_address":"0x0000000000000000000000000000000000000001"}"#,
+        )
+        .unwrap();
+        assert!(config.build_counter().is_err());
+    }
+
+    #[test]
     fn builds_a_provider_and_contract_for_each_configured_chain() {
         let config: ChainsConfig = serde_json::from_str(
             r#"{
                 "default_chain": "ethereum",
                 "chains": {
                     "ethereum": {
-                        "rpc_url": "http://127.0.0.1:8545",
+                        "rpc_urls": ["http://127.0.0.1:8545", "https://localhost:8547"],
                         "contract_address": "0x0000000000000000000000000000000000000001"
                     },
                     "tron": {

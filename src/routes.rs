@@ -1,6 +1,5 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc};
 
-use alloy::{contract, transports::TransportError};
 use axum::{
     Extension, Json, Router,
     extract::Path,
@@ -10,11 +9,8 @@ use axum::{
 };
 use serde_json::json;
 use thiserror::Error;
-use tokio::time::{error::Elapsed, timeout};
 
-use crate::counter::Counter;
-
-const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+use crate::counter::{Counter, RpcError};
 
 pub fn router(counter: Counter) -> Router {
     Router::new()
@@ -40,12 +36,8 @@ pub fn multi_router(
 
 #[derive(Debug, Error)]
 pub enum ApiError {
-    #[error("contract query failed: {0}")]
-    ContractError(#[from] contract::Error),
-    #[error("provider query failed: {0}")]
-    ProviderError(#[from] TransportError),
-    #[error("RPC request timed out: {0}")]
-    Timeout(#[from] Elapsed),
+    #[error(transparent)]
+    Rpc(#[from] RpcError),
     #[error("chain not configured")]
     ChainNotFound,
 }
@@ -53,15 +45,15 @@ pub enum ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, code, message) = match &self {
-            Self::ContractError(_) | Self::ProviderError(_) => (
-                StatusCode::BAD_GATEWAY,
-                "rpc_error",
-                "Blockchain RPC request failed",
-            ),
-            Self::Timeout(_) => (
+            Self::Rpc(RpcError::Timeout) => (
                 StatusCode::GATEWAY_TIMEOUT,
                 "rpc_timeout",
                 "Blockchain RPC request timed out",
+            ),
+            Self::Rpc(_) => (
+                StatusCode::BAD_GATEWAY,
+                "rpc_error",
+                "Blockchain RPC request failed",
             ),
             Self::ChainNotFound => (
                 StatusCode::NOT_FOUND,
@@ -101,13 +93,13 @@ async fn handle_chain_block(
 pub async fn handle_number(
     Extension(counter): Extension<Counter>,
 ) -> Result<Json<String>, ApiError> {
-    let number = timeout(RPC_TIMEOUT, counter.get_number()).await??;
+    let number = counter.get_number().await?;
     Ok(Json(number.to_string()))
 }
 
 pub async fn handle_block_number(
     Extension(counter): Extension<Counter>,
 ) -> Result<Json<String>, ApiError> {
-    let block_number = timeout(RPC_TIMEOUT, counter.get_block_number()).await??;
+    let block_number = counter.get_block_number().await?;
     Ok(Json(block_number.to_string()))
 }
