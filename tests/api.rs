@@ -7,7 +7,7 @@ use alloy::{
 };
 use axum::{Json, Router, extract::State, routing::post};
 use reqwest::{Client, StatusCode, header::CONTENT_TYPE};
-use rust_chain::{counter::Counter, routes};
+use rust_chain::{address::AddressFormat, counter::Counter, routes};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
@@ -18,10 +18,39 @@ enum MockReply {
         block: u64,
         contract: Address,
     },
+    Queries {
+        account: Address,
+        token: Address,
+        balance: U256,
+        height: u64,
+    },
     EmptyContractResult,
     HttpError,
     RpcError,
     Stall,
+}
+
+const TRANSACTION_HASH: &str = "0x0000000000000000000000000000000000000000000000000000000000000007";
+
+fn transaction_details(account: Address, token: Address) -> Value {
+    json!({
+        "hash": TRANSACTION_HASH,
+        "from": format!("{account:#x}"),
+        "to": format!("{token:#x}"),
+        "blockNumber": "0x7b",
+        "value": "0x100",
+        "chainSpecificField": "preserved"
+    })
+}
+
+fn block_details(height: u64) -> Value {
+    json!({
+        "number": format!("0x{height:x}"),
+        "hash": "0x0000000000000000000000000000000000000000000000000000000000000008",
+        "timestamp": "0x1234",
+        "transactions": [TRANSACTION_HASH],
+        "stateRoot": "0x"
+    })
 }
 
 async fn serve(app: Router) -> String {
@@ -75,6 +104,53 @@ async fn mock_rpc(
         MockReply::RpcError => {
             response["error"] = json!({ "code": -32000, "message": "mock node failure" });
         }
+        MockReply::Queries {
+            account,
+            token,
+            balance,
+            height,
+        } => {
+            response["result"] = match request["method"].as_str() {
+                Some("eth_getBalance") => {
+                    assert_eq!(
+                        request["params"],
+                        json!([format!("{account:#x}"), "latest"])
+                    );
+                    json!(format!("0x{balance:x}"))
+                }
+                Some("eth_call") => {
+                    let transaction = &request["params"][0];
+                    assert_eq!(transaction["to"], json!(format!("{token:#x}")));
+                    let input = transaction.get("input").or_else(|| transaction.get("data"));
+                    assert_eq!(
+                        input,
+                        Some(&json!(format!(
+                            "0x70a08231000000000000000000000000{account:x}"
+                        )))
+                    );
+                    assert_eq!(request["params"][1], "latest");
+                    json!(format!("0x{balance:064x}"))
+                }
+                Some("eth_getTransactionByHash") => {
+                    if request["params"] == json!([TRANSACTION_HASH]) {
+                        transaction_details(account, token)
+                    } else {
+                        Value::Null
+                    }
+                }
+                Some("eth_getBlockByNumber") => {
+                    assert_eq!(request["params"][1], false);
+                    if request["params"][0] == "latest"
+                        || request["params"][0] == format!("0x{height:x}")
+                    {
+                        block_details(height)
+                    } else {
+                        Value::Null
+                    }
+                }
+                method => panic!("unexpected RPC method {method:?}"),
+            };
+        }
         MockReply::HttpError => return Err(StatusCode::SERVICE_UNAVAILABLE),
         MockReply::EmptyContractResult => {
             assert_eq!(request["method"], "eth_call");
@@ -90,6 +166,267 @@ fn http_client() -> Client {
         .timeout(Duration::from_secs(15))
         .build()
         .unwrap()
+}
+
+#[tokio::test]
+async fn queries_wallet_token_transaction_and_block_on_the_selected_chain() {
+    let account = Address::with_last_byte(1);
+    let token = Address::with_last_byte(2);
+    let mut counters = HashMap::new();
+    for (chain, balance, height) in [("ethereum", U256::MAX, 123), ("polygon", U256::ZERO, 456)] {
+        let provider = mock_provider(MockReply::Queries {
+            account,
+            token,
+            balance,
+            height,
+        })
+        .await;
+        let counter = mock_counter(MockReply::HttpError, Address::ZERO)
+            .await
+            .with_fallbacks(vec![provider]);
+        counters.insert(chain.to_owned(), counter);
+    }
+    let url = serve(routes::multi_router("ethereum", counters).unwrap()).await;
+    let client = http_client();
+    for (prefix, balance, height) in [
+        ("", U256::MAX, 123),
+        ("/chains/ethereum", U256::MAX, 123),
+        ("/chains/polygon", U256::ZERO, 456),
+    ] {
+        for path in [
+            format!("/balance/{account:#x}"),
+            format!("/token-balance/{token:#x}/{account:#x}"),
+        ] {
+            assert_response(
+                &client,
+                &url,
+                &format!("{prefix}{path}"),
+                StatusCode::OK,
+                json!(balance.to_string()),
+            )
+            .await;
+        }
+        assert_response(
+            &client,
+            &url,
+            &format!("{prefix}/transaction/{TRANSACTION_HASH}"),
+            StatusCode::OK,
+            transaction_details(account, token),
+        )
+        .await;
+        for height_path in [height.to_string(), "latest".to_owned()] {
+            assert_response(
+                &client,
+                &url,
+                &format!("{prefix}/block/{height_path}"),
+                StatusCode::OK,
+                block_details(height),
+            )
+            .await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn normalizes_tron_addresses_in_wallet_and_token_queries() {
+    let account = AddressFormat::Tron
+        .parse("TJRabPrwbZy45sbavfcjinPJC18kjpRTv8")
+        .unwrap();
+    let token = AddressFormat::Tron
+        .parse("4142a1e39aefa49290f2b3f9ed688d7cecf86cd6e0")
+        .unwrap();
+    let counter = mock_counter(
+        MockReply::Queries {
+            account,
+            token,
+            balance: U256::from(12345),
+            height: 123,
+        },
+        Address::ZERO,
+    )
+    .await
+    .with_address_format(AddressFormat::Tron);
+    let url =
+        serve(routes::multi_router("tron", HashMap::from([("tron".to_owned(), counter)])).unwrap())
+            .await;
+    let client = http_client();
+    for account_path in [
+        "TJRabPrwbZy45sbavfcjinPJC18kjpRTv8",
+        "415CBDD86A2FA8DC4BDDD8A8F69DBA48572EEC07FB",
+        "0x5cbdd86a2fa8dc4bddd8a8f69dba48572eec07fb",
+    ] {
+        assert_response(
+            &client,
+            &url,
+            &format!("/chains/tron/balance/{account_path}"),
+            StatusCode::OK,
+            json!("12345"),
+        )
+        .await;
+        assert_response(&client, &url, &format!("/chains/tron/token-balance/4142a1e39aefa49290f2b3f9ed688d7cecf86cd6e0/{account_path}"),
+            StatusCode::OK, json!("12345")).await;
+    }
+    assert_response(
+        &client,
+        &url,
+        &format!("/chains/tron/transaction/{}", &TRANSACTION_HASH[2..]),
+        StatusCode::OK,
+        transaction_details(account, token),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn validates_query_parameters_and_reports_missing_resources() {
+    let account = Address::with_last_byte(1);
+    let token = Address::with_last_byte(2);
+    let counter = mock_counter(
+        MockReply::Queries {
+            account,
+            token,
+            balance: U256::ZERO,
+            height: 123,
+        },
+        Address::ZERO,
+    )
+    .await;
+    let url = serve(
+        routes::multi_router(
+            "ethereum",
+            HashMap::from([("ethereum".to_owned(), counter)]),
+        )
+        .unwrap(),
+    )
+    .await;
+    let client = http_client();
+    for prefix in ["", "/chains/ethereum"] {
+        for (path, code, message) in [
+            (
+                "/balance/invalid".to_owned(),
+                "invalid_address",
+                "Invalid blockchain address",
+            ),
+            (
+                "/balance/TJRabPrwbZy45sbavfcjinPJC18kjpRTv8".to_owned(),
+                "invalid_address",
+                "Invalid blockchain address",
+            ),
+            (
+                format!("/token-balance/invalid/{account:#x}"),
+                "invalid_address",
+                "Invalid blockchain address",
+            ),
+            (
+                format!("/token-balance/{token:#x}/invalid"),
+                "invalid_address",
+                "Invalid blockchain address",
+            ),
+            (
+                "/transaction/0x1234".to_owned(),
+                "invalid_transaction_hash",
+                "Invalid transaction hash",
+            ),
+            (
+                "/block/-1".to_owned(),
+                "invalid_block_height",
+                "Use a non-negative decimal block height or latest",
+            ),
+            (
+                "/block/18446744073709551616".to_owned(),
+                "invalid_block_height",
+                "Use a non-negative decimal block height or latest",
+            ),
+        ] {
+            assert_response(
+                &client,
+                &url,
+                &format!("{prefix}{path}"),
+                StatusCode::BAD_REQUEST,
+                json!({"code": code, "message": message}),
+            )
+            .await;
+        }
+        assert_response(
+            &client,
+            &url,
+            &format!("{prefix}/transaction/{:#x}", alloy::primitives::B256::ZERO),
+            StatusCode::NOT_FOUND,
+            json!({"code":"transaction_not_found","message":"Transaction not found"}),
+        )
+        .await;
+        assert_response(
+            &client,
+            &url,
+            &format!("{prefix}/block/124"),
+            StatusCode::NOT_FOUND,
+            json!({"code":"block_not_found","message":"Block not found"}),
+        )
+        .await;
+    }
+    assert_response(
+        &client,
+        &url,
+        &format!("/chains/missing/balance/{account:#x}"),
+        StatusCode::NOT_FOUND,
+        json!({"code":"chain_not_found","message":"Requested chain is not configured"}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn expanded_queries_preserve_rpc_error_and_timeout_responses() {
+    let account = Address::with_last_byte(1);
+    let token = Address::with_last_byte(2);
+    let paths = [
+        format!("/balance/{account:#x}"),
+        format!("/token-balance/{token:#x}/{account:#x}"),
+        format!("/transaction/{TRANSACTION_HASH}"),
+        "/block/latest".to_owned(),
+    ];
+    let error_url = start_mock_api(MockReply::RpcError).await;
+    let client = http_client();
+    for path in &paths {
+        assert_response(
+            &client,
+            &error_url,
+            path,
+            StatusCode::BAD_GATEWAY,
+            json!({"code":"rpc_error","message":"Blockchain RPC request failed"}),
+        )
+        .await;
+    }
+    let stall_url = start_mock_api(MockReply::Stall).await;
+    let body = json!({"code":"rpc_timeout","message":"Blockchain RPC request timed out"});
+    tokio::join!(
+        assert_response(
+            &client,
+            &stall_url,
+            &paths[0],
+            StatusCode::GATEWAY_TIMEOUT,
+            body.clone()
+        ),
+        assert_response(
+            &client,
+            &stall_url,
+            &paths[1],
+            StatusCode::GATEWAY_TIMEOUT,
+            body.clone()
+        ),
+        assert_response(
+            &client,
+            &stall_url,
+            &paths[2],
+            StatusCode::GATEWAY_TIMEOUT,
+            body.clone()
+        ),
+        assert_response(
+            &client,
+            &stall_url,
+            &paths[3],
+            StatusCode::GATEWAY_TIMEOUT,
+            body
+        ),
+    );
 }
 
 async fn assert_response(client: &Client, url: &str, path: &str, status: StatusCode, body: Value) {
@@ -414,21 +751,16 @@ async fn returns_a_stable_504_for_stalled_rpc_requests() {
     );
 }
 
-#[tokio::test]
-#[ignore = "requires Foundry's anvil and forge on PATH"]
-async fn serves_deployed_counter_state_on_anvil() {
-    let anvil = Anvil::new().spawn();
-    let rpc_url = anvil.endpoint_url();
-    let sender = format!("{:#x}", anvil.addresses()[0]);
+fn deploy_contract(rpc_url: &str, sender: &str, contract: &str) -> Address {
     let output = Command::new("forge")
         .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("contracts"))
         .args([
             "create",
-            "src/Counter.sol:Counter",
+            contract,
             "--rpc-url",
-            rpc_url.as_str(),
+            rpc_url,
             "--from",
-            &sender,
+            sender,
             "--unlocked",
             "--broadcast",
             "--json",
@@ -442,7 +774,22 @@ async fn serves_deployed_counter_state_on_anvil() {
         String::from_utf8_lossy(&output.stderr),
     );
     let deployment: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let address = serde_json::from_value(deployment["deployedTo"].clone()).unwrap();
+    serde_json::from_value(deployment["deployedTo"].clone()).unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires Foundry's anvil and forge on PATH"]
+async fn serves_deployed_counter_state_on_anvil() {
+    let anvil = Anvil::new().spawn();
+    let rpc_url = anvil.endpoint_url();
+    let account = anvil.addresses()[0];
+    let sender = format!("{account:#x}");
+    let address = deploy_contract(rpc_url.as_str(), &sender, "src/Counter.sol:Counter");
+    let token = deploy_contract(
+        rpc_url.as_str(),
+        &sender,
+        "test/fixtures/BalanceToken.sol:BalanceToken",
+    );
     let provider = RootProvider::new_http(rpc_url);
     let counter = Counter::new(provider.clone(), address);
     let url = start_api(counter.clone()).await;
@@ -467,7 +814,7 @@ async fn serves_deployed_counter_state_on_anvil() {
 
     let fallback_counter = mock_counter(MockReply::HttpError, address)
         .await
-        .with_fallbacks(vec![provider]);
+        .with_fallbacks(vec![provider.clone()]);
     let fallback_url = start_api(fallback_counter).await;
     assert_response(
         &client,
@@ -485,4 +832,73 @@ async fn serves_deployed_counter_state_on_anvil() {
         json!(latest_block.to_string()),
     )
     .await;
+
+    let balance = provider.get_balance(account).await.unwrap();
+    assert_response(
+        &client,
+        &fallback_url,
+        &format!("/balance/{account:#x}"),
+        StatusCode::OK,
+        json!(balance.to_string()),
+    )
+    .await;
+    assert_response(
+        &client,
+        &fallback_url,
+        &format!("/token-balance/{token:#x}/{account:#x}"),
+        StatusCode::OK,
+        json!("123456789"),
+    )
+    .await;
+    assert_response(
+        &client,
+        &fallback_url,
+        &format!("/token-balance/{token:#x}/{:#x}", anvil.addresses()[1]),
+        StatusCode::OK,
+        json!("0"),
+    )
+    .await;
+
+    let transaction = client
+        .get(format!(
+            "{fallback_url}/transaction/{:#x}",
+            receipt.transaction_hash
+        ))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(
+        transaction["hash"],
+        json!(format!("{:#x}", receipt.transaction_hash))
+    );
+    assert_eq!(transaction["from"], json!(sender));
+    assert_eq!(transaction["to"], json!(format!("{address:#x}")));
+    assert_eq!(
+        transaction["blockNumber"],
+        json!(format!("0x{latest_block:x}"))
+    );
+    let block = client
+        .get(format!("{fallback_url}/block/{latest_block}"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(block["number"], json!(format!("0x{latest_block:x}")));
+    assert_eq!(
+        block["hash"],
+        json!(format!("{:#x}", receipt.block_hash.unwrap()))
+    );
+    assert_eq!(
+        block["transactions"],
+        json!([format!("{:#x}", receipt.transaction_hash)])
+    );
 }
