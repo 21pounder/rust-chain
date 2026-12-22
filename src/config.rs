@@ -1,22 +1,11 @@
 use std::{collections::HashMap, env, fs, net::SocketAddr};
 
-use alloy::{
-    primitives::{Address, hex},
-    providers::RootProvider,
-};
-use rust_chain::counter::Counter;
+use alloy::providers::RootProvider;
+use rust_chain::{address::AddressFormat, counter::Counter};
 use serde::Deserialize;
 use url::Url;
 
 const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:3000";
-
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum AddressFormat {
-    #[default]
-    Evm,
-    Tron,
-}
 
 #[derive(Deserialize)]
 struct ChainConfig {
@@ -29,13 +18,10 @@ struct ChainConfig {
 
 impl ChainConfig {
     fn build_counter(&self) -> Result<Counter, String> {
-        let address = match self.address_format {
-            AddressFormat::Evm => self
-                .contract_address
-                .parse::<Address>()
-                .map_err(|error| format!("Invalid CONTRACT_ADDRESS: {error}"))?,
-            AddressFormat::Tron => parse_tron_address(&self.contract_address)?,
-        };
+        let address = self
+            .address_format
+            .parse(&self.contract_address)
+            .map_err(|error| format!("Invalid CONTRACT_ADDRESS: {error}"))?;
         let urls = match (&self.rpc_url, &self.rpc_urls) {
             (Some(url), None) => std::slice::from_ref(url),
             (None, Some(urls)) if !urls.is_empty() => urls.as_slice(),
@@ -56,31 +42,10 @@ impl ChainConfig {
             .collect::<Result<Vec<_>, String>>()?
             .into_iter();
         let primary = providers.next().expect("at least one RPC URL is required");
-        Ok(Counter::new(primary, address).with_fallbacks(providers.collect()))
+        Ok(Counter::new(primary, address)
+            .with_fallbacks(providers.collect())
+            .with_address_format(self.address_format))
     }
-}
-
-fn parse_tron_address(value: &str) -> Result<Address, String> {
-    if let Ok(address) = value.parse::<Address>() {
-        return Ok(address);
-    }
-    let invalid = || "Invalid TRON CONTRACT_ADDRESS".to_owned();
-    let bytes = if value.starts_with('T') {
-        bs58::decode(value)
-            .with_check(Some(0x41))
-            .into_vec()
-            .map_err(|_| invalid())?
-    } else {
-        let value = value
-            .strip_prefix("0x")
-            .or_else(|| value.strip_prefix("0X"))
-            .unwrap_or(value);
-        hex::decode(value).map_err(|_| invalid())?
-    };
-    if bytes.len() != 21 || bytes[0] != 0x41 {
-        return Err(invalid());
-    }
-    Ok(Address::from_slice(&bytes[1..]))
 }
 
 #[derive(Deserialize)]
@@ -168,34 +133,7 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy::{providers::Provider, transports::http::Http};
-
-    #[test]
-    fn converts_tron_addresses_to_evm_addresses() {
-        let expected: Address = "0x5cbdd86a2fa8dc4bddd8a8f69dba48572eec07fb"
-            .parse()
-            .unwrap();
-        for address in [
-            "TJRabPrwbZy45sbavfcjinPJC18kjpRTv8",
-            "415CBDD86A2FA8DC4BDDD8A8F69DBA48572EEC07FB",
-            "0x415CBDD86A2FA8DC4BDDD8A8F69DBA48572EEC07FB",
-            "0x5cbdd86a2fa8dc4bddd8a8f69dba48572eec07fb",
-        ] {
-            assert_eq!(parse_tron_address(address).unwrap(), expected, "{address}");
-        }
-    }
-
-    #[test]
-    fn rejects_invalid_tron_addresses() {
-        for address in [
-            "TJRabPrwbZy45sbavfcjinPJC18kjpRTv9",
-            "425CBDD86A2FA8DC4BDDD8A8F69DBA48572EEC07FB",
-            "41",
-            "invalid",
-        ] {
-            assert!(parse_tron_address(address).is_err(), "{address}");
-        }
-    }
+    use alloy::{primitives::Address, providers::Provider, transports::http::Http};
 
     #[test]
     fn rejects_missing_default_chain() {
@@ -255,6 +193,16 @@ mod tests {
             "0x5cbdd86a2fa8dc4bddd8a8f69dba48572eec07fb"
                 .parse::<Address>()
                 .unwrap()
+        );
+        assert!(
+            counters["tron"]
+                .parse_address("TJRabPrwbZy45sbavfcjinPJC18kjpRTv8")
+                .is_ok()
+        );
+        assert!(
+            counters["ethereum"]
+                .parse_address("TJRabPrwbZy45sbavfcjinPJC18kjpRTv8")
+                .is_err()
         );
         for (name, url) in [
             ("ethereum", "http://127.0.0.1:8545/"),

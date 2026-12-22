@@ -6,7 +6,7 @@
 
 ## Overview
 
-**rust-chain** provides a lightweight RESTful API that reads Counter contract state and block heights across configured networks, including Ethereum, BNB Smart Chain, Polygon PoS and TRON-compatible JSON-RPC.
+**rust-chain** provides a lightweight RESTful API for Counter contract state, wallet and token balances, transaction details, and block queries across configured networks, including Ethereum, BNB Smart Chain, Polygon PoS and TRON-compatible JSON-RPC.
 
 ## Tech Stack
 
@@ -58,12 +58,27 @@
 | `GET` | `/block` | Returns the latest block number on the default chain |
 | `GET` | `/chains/{chain}/number` | Returns the counter value on the named chain |
 | `GET` | `/chains/{chain}/block` | Returns the latest block number on the named chain |
+| `GET` | `/balance/{address}` | Returns the latest native currency balance |
+| `GET` | `/token-balance/{token}/{address}` | Returns the latest ERC-20 or TRC-20 token balance |
+| `GET` | `/transaction/{hash}` | Returns the transaction object by hash |
+| `GET` | `/block/{height}` | Returns the block object by decimal height or `latest` |
 
-All four endpoints return decimal values as JSON strings. Each query has a five-second deadline across all RPC attempts. Errors return a JSON object with `code` and `message` fields.
+The four new endpoints query the default chain or can be prefixed with `/chains/{chain}` to select a configured network, for example `/chains/bsc/balance/{address}` and `/chains/tron/block/latest`.
+
+Counter values, block heights, and balances are decimal JSON strings. Native balances use the smallest unit (wei for Ethereum, BNB Smart Chain and Polygon PoS, sun for TRON). Token balances are returned in raw token units from `balanceOf(address)`, without applying token decimals. Both account and token contract addresses use the selected chain's configured address format.
+
+Transaction hashes contain 64 hexadecimal digits with an optional `0x` prefix. Transaction and block details return the node's JSON-RPC result object, with chain-specific fields and hexadecimal quantities preserved. Block details include transaction hashes, which can be queried individually. Transaction details are the transaction object returned by `eth_getTransactionByHash`. Field semantics can vary by network, particularly on TRON. [TRON transaction reference](https://developers.tron.network/reference/eth_gettransactionbyhash) · [TRON balance reference](https://developers.tron.network/reference/eth_getbalance)
+
+Each query has a five-second deadline across all RPC attempts. Errors return a JSON object with `code` and `message` fields.
 
 | HTTP status | Error code | Condition |
 |-------------|------------|-----------|
+| `400 Bad Request` | `invalid_address` | Invalid account or token address for the selected chain |
+| `400 Bad Request` | `invalid_transaction_hash` | Invalid 32-byte transaction hash |
+| `400 Bad Request` | `invalid_block_height` | Height is outside the unsigned 64-bit decimal range or is an unsupported tag |
 | `404 Not Found` | `chain_not_found` | The requested chain name is absent from the configuration |
+| `404 Not Found` | `transaction_not_found` | The first successful RPC response is null for the transaction |
+| `404 Not Found` | `block_not_found` | The first successful RPC response is null for the block |
 | `502 Bad Gateway` | `rpc_error` | All RPC attempts failed without timing out |
 | `504 Gateway Timeout` | `rpc_timeout` | No attempt succeeded and at least one timed out, or the query deadline was reached |
 
@@ -123,6 +138,8 @@ export CHAINS_CONFIG_FILE=.env.chains.json
 cargo run --locked
 curl http://127.0.0.1:3000/chains/bsc/number
 curl http://127.0.0.1:3000/chains/polygon/block
+curl http://127.0.0.1:3000/chains/tron/balance/TJRabPrwbZy45sbavfcjinPJC18kjpRTv8
+curl http://127.0.0.1:3000/chains/ethereum/block/latest
 ```
 
 `CHAINS_CONFIG_FILE` takes precedence over the single-chain environment variables. The existing endpoints query `default_chain`. In single-chain mode, the named chain is `default`. Chain names are case-sensitive and allow ASCII letters, digits, hyphens and underscores.
@@ -145,7 +162,7 @@ cargo test --locked
 cargo test --locked --test api serves_deployed_counter_state_on_anvil -- --ignored
 ```
 
-The Anvil test requires `anvil` and `forge` on `PATH`. It starts its own local node and uses one of Anvil's built-in accounts.
+The Anvil test requires `anvil` and `forge` on `PATH`. It starts its own local node, deploys Counter and a token balance fixture, and checks wallet, token, transaction and block queries, including failover to the real node.
 
 ### Continuous Integration
 
@@ -180,9 +197,10 @@ cd contracts && forge script script/Counter.s.sol --rpc-url http://127.0.0.1:854
 rust-chain/
 ├── src/
 │   ├── main.rs          # Entry point
-│   ├── config.rs        # Network configuration and address parsing
+│   ├── config.rs        # Network configuration
+│   ├── address.rs       # EVM and TRON address parsing
 │   ├── lib.rs           # Module exports
-│   ├── counter.rs       # Contract wrapper (sol! bindings)
+│   ├── counter.rs       # Chain queries, contract bindings and RPC failover
 │   ├── routes.rs        # Axum HTTP handlers + error types
 │   └── counter.json     # Contract ABI definition
 ├── contracts/

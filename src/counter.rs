@@ -2,13 +2,16 @@ use std::{future::Future, sync::Arc, time::Duration};
 
 use alloy::{
     contract,
-    primitives::{Address, U256},
+    primitives::{Address, B256, U256},
     providers::{Provider, RootProvider},
     sol,
     transports::TransportError,
 };
+use serde_json::{Map, Value};
 use thiserror::Error;
 use tokio::time::{Instant, timeout_at};
+
+use crate::address::{AddressFormat, InvalidAddress};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -18,11 +21,19 @@ sol!(
     "src/counter.json"
 );
 
+sol! {
+    #[sol(rpc)]
+    interface FungibleToken {
+        function balanceOf(address account) external view returns (uint256);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Counter {
     pub client: RootProvider,
     pub contract: CounterContract::CounterContractInstance<RootProvider>,
     fallbacks: Arc<[RootProvider]>,
+    address_format: AddressFormat,
 }
 
 #[derive(Debug, Error)]
@@ -42,12 +53,22 @@ impl Counter {
             client: provider,
             contract,
             fallbacks: Arc::default(),
+            address_format: AddressFormat::default(),
         }
     }
 
     pub fn with_fallbacks(mut self, providers: Vec<RootProvider>) -> Self {
         self.fallbacks = providers.into();
         self
+    }
+
+    pub fn with_address_format(mut self, address_format: AddressFormat) -> Self {
+        self.address_format = address_format;
+        self
+    }
+
+    pub fn parse_address(&self, value: &str) -> Result<Address, InvalidAddress> {
+        self.address_format.parse(value)
     }
 
     pub async fn get_number(&self) -> Result<U256, RpcError> {
@@ -64,6 +85,54 @@ impl Counter {
     pub async fn get_block_number(&self) -> Result<u64, RpcError> {
         self.query_rpc(|provider| async move { provider.get_block_number().await })
             .await
+    }
+
+    pub async fn get_balance(&self, address: Address) -> Result<U256, RpcError> {
+        self.query_rpc(move |provider| async move { provider.get_balance(address).latest().await })
+            .await
+    }
+
+    pub async fn get_token_balance(
+        &self,
+        token: Address,
+        account: Address,
+    ) -> Result<U256, RpcError> {
+        self.query_rpc(move |provider| async move {
+            FungibleToken::new(token, provider)
+                .balanceOf(account)
+                .call()
+                .await
+        })
+        .await
+    }
+
+    // Return the RPC objects so fields from different EVM-compatible chains are preserved.
+    pub async fn get_transaction(
+        &self,
+        hash: B256,
+    ) -> Result<Option<Map<String, Value>>, RpcError> {
+        self.query_rpc(move |provider| async move {
+            provider
+                .raw_request("eth_getTransactionByHash".into(), (hash,))
+                .await
+        })
+        .await
+    }
+
+    pub async fn get_block(
+        &self,
+        height: Option<u64>,
+    ) -> Result<Option<Map<String, Value>>, RpcError> {
+        let number = height.map_or_else(|| "latest".to_owned(), |height| format!("0x{height:x}"));
+        self.query_rpc(move |provider| {
+            let number = number.clone();
+            async move {
+                provider
+                    .raw_request("eth_getBlockByNumber".into(), (number, false))
+                    .await
+            }
+        })
+        .await
     }
 
     async fn query_rpc<T, E, F>(&self, query: impl Fn(RootProvider) -> F) -> Result<T, RpcError>

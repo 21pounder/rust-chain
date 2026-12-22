@@ -6,7 +6,7 @@
 
 ## 项目简介
 
-**rust-chain** 提供轻量级 RESTful API，可配置以太坊、BNB Smart Chain、Polygon PoS 和支持兼容 JSON-RPC 的 TRON 网络，读取各网络的 Counter 合约状态及最新区块高度。
+**rust-chain** 提供轻量级 RESTful API，可配置以太坊、BNB Smart Chain、Polygon PoS 和支持兼容 JSON-RPC 的 TRON 网络，查询 Counter 合约状态、钱包余额、代币余额、交易详情和区块信息。
 
 ## 技术栈
 
@@ -58,12 +58,27 @@
 | `GET` | `/block` | 返回默认链的最新区块号 |
 | `GET` | `/chains/{chain}/number` | 返回指定链的 Counter 计数值 |
 | `GET` | `/chains/{chain}/block` | 返回指定链的最新区块号 |
+| `GET` | `/balance/{address}` | 返回钱包最新原生币余额 |
+| `GET` | `/token-balance/{token}/{address}` | 返回 ERC-20 或 TRC-20 代币余额 |
+| `GET` | `/transaction/{hash}` | 按交易哈希查询交易详情 |
+| `GET` | `/block/{height}` | 按十进制区块高度或 `latest` 查询区块详情 |
 
-以上接口均以 JSON 字符串返回十进制数值。每次查询的所有 RPC 尝试共享 5 秒总等待时间。失败时返回包含 `code` 和 `message` 字段的 JSON 对象。
+新增的四个接口默认查询默认链，也可添加 `/chains/{chain}` 前缀查询指定链，例如 `/chains/bsc/balance/{address}`、`/chains/tron/block/latest`。
+
+Counter 计数、区块高度和余额均以 JSON 字符串返回十进制整数。原生币余额使用最小单位（以太坊、BNB Smart Chain 和 Polygon PoS 使用 wei，TRON 使用 sun）。代币余额返回 `balanceOf(address)` 的原始整数，调用方可按代币精度换算。钱包地址和代币合约地址均按所选网络的地址格式解析。
+
+交易哈希为 64 位十六进制字符，可以带 `0x` 前缀。交易和区块详情返回节点的 JSON-RPC 结果对象，保留网络特有字段和十六进制数值。区块详情中的交易列表包含交易哈希，可以逐笔查询。交易详情对应 `eth_getTransactionByHash` 的交易对象。部分字段在 TRON 等网络上的含义存在差异。[TRON 交易查询](https://developers.tron.network/reference/eth_gettransactionbyhash) · [TRON 余额查询](https://developers.tron.network/reference/eth_getbalance)
+
+每次查询的所有 RPC 尝试共享 5 秒总等待时间。失败时返回包含 `code` 和 `message` 字段的 JSON 对象。
 
 | HTTP 状态 | 错误码 | 触发条件 |
 |-----------|--------|----------|
+| `400 Bad Request` | `invalid_address` | 钱包地址或代币地址格式错误 |
+| `400 Bad Request` | `invalid_transaction_hash` | 交易哈希不是有效的 32 字节哈希 |
+| `400 Bad Request` | `invalid_block_height` | 区块高度超出无符号 64 位十进制范围或使用了不支持的标签 |
 | `404 Not Found` | `chain_not_found` | 查询的网络未配置 |
+| `404 Not Found` | `transaction_not_found` | 首次成功的 RPC 响应返回空交易 |
+| `404 Not Found` | `block_not_found` | 首次成功的 RPC 响应返回空区块 |
 | `502 Bad Gateway` | `rpc_error` | 所有 RPC 尝试均失败且无超时 |
 | `504 Gateway Timeout` | `rpc_timeout` | 无成功响应且至少一次尝试超时，或查询达到总等待时间 |
 
@@ -126,6 +141,8 @@ cargo run --locked
 # 在另一个终端查询
 curl.exe http://127.0.0.1:3000/chains/bsc/number
 curl.exe http://127.0.0.1:3000/chains/polygon/block
+curl.exe http://127.0.0.1:3000/chains/tron/balance/TJRabPrwbZy45sbavfcjinPJC18kjpRTv8
+curl.exe http://127.0.0.1:3000/chains/ethereum/block/latest
 ```
 
 `CHAINS_CONFIG_FILE` 优先于单链环境变量。原有接口查询 `default_chain`，单链配置模式下链名为 `default`。链名区分大小写，允许英文字母、数字、连字符和下划线。
@@ -148,7 +165,7 @@ cargo test --locked
 cargo test --locked --test api serves_deployed_counter_state_on_anvil -- --ignored
 ```
 
-Anvil 测试需要在 `PATH` 中提供 `anvil` 和 `forge`。测试会启动独立的本地节点，并使用 Anvil 内置账户。
+Anvil 测试需要在 `PATH` 中提供 `anvil` 和 `forge`。测试启动独立本地节点、部署 Counter 和代币余额测试合约，验证钱包、代币、交易及区块查询，并测试切换到真实节点。
 
 ### 持续集成
 
@@ -183,9 +200,10 @@ cd contracts && forge script script/Counter.s.sol --rpc-url http://127.0.0.1:854
 rust-chain/
 ├── src/
 │   ├── main.rs          # 程序入口
-│   ├── config.rs        # 多链配置与地址解析
+│   ├── config.rs        # 多链配置
+│   ├── address.rs       # EVM 和 TRON 地址解析
 │   ├── lib.rs           # 模块导出
-│   ├── counter.rs       # 合约封装（sol! 绑定）
+│   ├── counter.rs       # 链查询、合约绑定和 RPC 故障切换
 │   ├── routes.rs        # HTTP 路由处理 + 错误类型
 │   └── counter.json     # 合约 ABI 定义
 ├── contracts/
