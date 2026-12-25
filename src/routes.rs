@@ -86,6 +86,11 @@ impl IntoResponse for ApiError {
                 "rpc_timeout",
                 "Blockchain RPC request timed out",
             ),
+            Self::Rpc(RpcError::Busy) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "rpc_busy",
+                "Chain RPC concurrency limit reached",
+            ),
             Self::Rpc(_) => (
                 StatusCode::BAD_GATEWAY,
                 "rpc_error",

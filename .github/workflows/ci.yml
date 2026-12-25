@@ -17,6 +17,16 @@ jobs:
     name: Rust checks and API tests
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379/tcp
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
 
     steps:
       - uses: actions/checkout@v6
@@ -48,13 +58,18 @@ jobs:
       - name: Run Rust tests
         run: cargo test --locked
 
+      - name: Run Redis integration test
+        env:
+          TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.redis.ports[6379] }}/
+        run: cargo test --locked --test api redis_caches_successful_reads_by_chain_and_address_until_expiry -- --ignored
+
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
         with:
           cache: false
 
       - name: Run Anvil integration test
-        run: cargo test --locked --test api -- --ignored
+        run: cargo test --locked --test api serves_deployed_counter_state_on_anvil -- --ignored
 
   solidity:
     name: Solidity checks and contract tests

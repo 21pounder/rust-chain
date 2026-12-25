@@ -79,7 +79,9 @@ Counter 计数、区块高度和余额均以 JSON 字符串返回十进制整数
 | `404 Not Found` | `chain_not_found` | 查询的网络未配置 |
 | `404 Not Found` | `transaction_not_found` | 首次成功的 RPC 响应返回空交易 |
 | `404 Not Found` | `block_not_found` | 首次成功的 RPC 响应返回空区块 |
+| `429 Too Many Requests` | `rate_limited` | 同一来源 IP 请求超限，1 秒后重试 |
 | `502 Bad Gateway` | `rpc_error` | 所有 RPC 尝试均失败且无超时 |
+| `503 Service Unavailable` | `rpc_busy` | 所选链的 RPC 并发数已达上限 |
 | `504 Gateway Timeout` | `rpc_timeout` | 无成功响应且至少一次尝试超时，或查询达到总等待时间 |
 
 ## 快速开始
@@ -155,6 +157,23 @@ curl.exe http://127.0.0.1:3000/chains/ethereum/block/latest
 
 每次读取从主节点开始，遇到 RPC 错误、合约返回结果无效或超时时，自动尝试下一个节点。每个节点在同一次查询中最多尝试一次，剩余节点平分 5 秒总等待时间中的剩余时间。收到成功响应后立即结束查询，下一次请求仍从主节点开始。各链的故障切换独立进行。
 
+### 缓存与流量控制
+
+以下环境变量同时适用于单链和多链模式。
+
+| 环境变量 | 默认值 | 作用 |
+|----------|--------|------|
+| `REDIS_URL` | 未设置 | 设置后启用 Redis，例如 `redis://127.0.0.1:6379/0` |
+| `CACHE_TTL_SECS` | `3` | 缓存有效期，取值为 1 到 3600 秒 |
+| `RPC_MAX_CONCURRENCY` | `32` | 每个进程内每条链允许的最大并发 RPC 查询数，最小为 1 |
+| `RATE_LIMIT_PER_SECOND` | `60` | 每个进程内每个来源 IP 在固定 1 秒窗口中的请求上限，设为 `0` 可关闭限流 |
+
+Redis 缓存 `/block`、`/balance/{address}` 和 `/token-balance/{token}/{address}` 的成功结果。有效期内，默认路由与对应的指定链路由共享缓存。缓存键按链名、主 RPC 地址指纹、查询类型和标准化后的地址区分。Counter 计数、交易详情、区块详情和错误响应均跳过缓存。
+
+未设置 `REDIS_URL` 时直接查询 RPC。Redis 读写各自最多等待 50 毫秒，Redis 不可用时服务仍可查询 RPC。命中缓存不占用 RPC 并发名额。未命中时，每次查询在整个故障切换过程中占用一个名额。该链并发数已满时立即返回 HTTP 503。
+
+限流按 TCP 直连来源 IP 统计，所有链和缓存命中请求共用额度。如果使用反向代理，经过同一代理 IP 的客户端共享额度。服务忽略转发头，返回 429 时附带 `Retry-After: 1`。
+
 ### API 集成测试
 
 ```bash
@@ -163,13 +182,16 @@ cargo test --locked
 
 # 在本地 Anvil 部署 Counter，再通过 HTTP 接口读取链上状态
 cargo test --locked --test api serves_deployed_counter_state_on_anvil -- --ignored
+
+# 使用独立的本地 Redis 测试实例
+TEST_REDIS_URL=redis://127.0.0.1:6379/0 cargo test --locked --test api redis_caches -- --ignored
 ```
 
 Anvil 测试需要在 `PATH` 中提供 `anvil` 和 `forge`。测试启动独立本地节点、部署 Counter 和代币余额测试合约，验证钱包、代币、交易及区块查询，并测试切换到真实节点。
 
 ### 持续集成
 
-[CI 工作流](.github/workflows/ci.yml) 在创建或更新 PR、向 `main` 推送时自动运行，也可以在 GitHub Actions 页面手动触发。它使用 Rust 1.93.0 执行格式检查、Clippy、构建以及模拟 RPC 和 Anvil 测试，并通过 Foundry 检查合约格式、编译合约和运行测试。测试使用本地网络，无需 RPC 凭证。
+[CI 工作流](.github/workflows/ci.yml) 在创建或更新 PR、向 `main` 推送时自动运行，也可以在 GitHub Actions 页面手动触发。它使用 Rust 1.93.0 执行格式检查、Clippy、构建以及模拟 RPC、Redis 和 Anvil 测试，并通过 Foundry 检查合约格式、编译合约和运行测试。测试使用本地网络，无需 RPC 凭证。
 
 ### 智能合约开发
 
@@ -203,7 +225,9 @@ rust-chain/
 │   ├── config.rs        # 多链配置
 │   ├── address.rs       # EVM 和 TRON 地址解析
 │   ├── lib.rs           # 模块导出
-│   ├── counter.rs       # 链查询、合约绑定和 RPC 故障切换
+│   ├── cache.rs         # 可选的 Redis 数值缓存
+│   ├── rate_limit.rs    # 按来源 IP 限制请求频率
+│   ├── counter.rs       # 链查询、并发控制和 RPC 故障切换
 │   ├── routes.rs        # HTTP 路由处理 + 错误类型
 │   └── counter.json     # 合约 ABI 定义
 ├── contracts/

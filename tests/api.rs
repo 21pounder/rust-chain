@@ -1,4 +1,13 @@
-use std::{collections::HashMap, path::Path, process::Command, time::Duration};
+use std::{
+    collections::HashMap,
+    path::Path,
+    process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use alloy::{
     node_bindings::Anvil,
@@ -7,9 +16,12 @@ use alloy::{
 };
 use axum::{Json, Router, extract::State, routing::post};
 use reqwest::{Client, StatusCode, header::CONTENT_TYPE};
-use rust_chain::{address::AddressFormat, counter::Counter, routes};
+use rust_chain::{
+    address::AddressFormat, cache::RedisCache, counter::Counter, rate_limit::with_rate_limit,
+    routes,
+};
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::Notify};
 
 #[derive(Clone, Copy)]
 enum MockReply {
@@ -56,7 +68,14 @@ fn block_details(height: u64) -> Value {
 async fn serve(app: Router) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap()
+    });
     url
 }
 
@@ -166,6 +185,224 @@ fn http_client() -> Client {
         .timeout(Duration::from_secs(15))
         .build()
         .unwrap()
+}
+
+#[tokio::test]
+async fn rate_limit_is_shared_across_routes_and_ignores_forwarded_headers() {
+    let counter = mock_counter(MockReply::RpcError, Address::ZERO).await;
+    let app = routes::multi_router("eth", HashMap::from([("eth".into(), counter)])).unwrap();
+    let url = serve(with_rate_limit(app, 1)).await;
+    let client = http_client();
+    let response = client
+        .get(format!("{url}/balance/invalid"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = client
+        .get(format!("{url}/chains/eth/block"))
+        .header("x-forwarded-for", "192.0.2.123")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.headers()["retry-after"], "1");
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"code":"rate_limited","message":"Too many requests"})
+    );
+}
+
+#[tokio::test]
+async fn limits_in_flight_queries_per_chain_across_default_and_named_routes() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let handler = {
+        let started = started.clone();
+        let release = release.clone();
+        move |Json(request): Json<Value>| {
+            let started = started.clone();
+            let release = release.clone();
+            async move {
+                started.notify_one();
+                release.notified().await;
+                Json(json!({"id":request["id"],"jsonrpc":"2.0","result":"0x7b"}))
+            }
+        }
+    };
+    let rpc = serve(Router::new().route("/", post(handler))).await;
+    let eth = Counter::new(RootProvider::new_http(rpc.parse().unwrap()), Address::ZERO);
+    assert!(eth.clone().with_rpc_limit(0).is_err());
+    let bsc = mock_counter(
+        MockReply::Success {
+            number: U256::ZERO,
+            block: 456,
+            contract: Address::ZERO,
+        },
+        Address::ZERO,
+    )
+    .await;
+    let counters = HashMap::from([
+        ("eth".into(), eth.with_rpc_limit(1).unwrap()),
+        ("bsc".into(), bsc.with_rpc_limit(1).unwrap()),
+    ]);
+    let url = serve(routes::multi_router("eth", counters).unwrap()).await;
+    let client = http_client();
+    let first = tokio::spawn(client.get(format!("{url}/block")).send());
+    tokio::time::timeout(Duration::from_secs(3), started.notified())
+        .await
+        .unwrap();
+    assert_response(
+        &client,
+        &url,
+        "/chains/eth/number",
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"code":"rpc_busy","message":"Chain RPC concurrency limit reached"}),
+    )
+    .await;
+    assert_response(
+        &client,
+        &url,
+        "/chains/bsc/block",
+        StatusCode::OK,
+        json!("456"),
+    )
+    .await;
+    release.notify_one();
+    assert_eq!(first.await.unwrap().unwrap().status(), StatusCode::OK);
+    release.notify_one();
+    assert_response(
+        &client,
+        &url,
+        "/chains/eth/block",
+        StatusCode::OK,
+        json!("123"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn bypasses_unresponsive_redis_without_losing_rpc_failover() {
+    let stalled = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redis_url = format!("redis://{}/", stalled.local_addr().unwrap());
+    assert!(RedisCache::new(&redis_url, 0).is_err());
+    assert!(RedisCache::new(&redis_url, 3601).is_err());
+    assert!(RedisCache::new("invalid", 3).is_err());
+    let cache = RedisCache::new(&redis_url, 3).unwrap();
+    let counter = mock_counter(MockReply::HttpError, Address::ZERO)
+        .await
+        .with_fallbacks(vec![
+            mock_provider(MockReply::Success {
+                number: U256::ZERO,
+                block: 123,
+                contract: Address::ZERO,
+            })
+            .await,
+        ])
+        .with_cache(cache, "unavailable");
+    let url = start_api(counter).await;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        assert_response(&http_client(), &url, "/block", StatusCode::OK, json!("123")),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_REDIS_URL pointing to a test Redis instance"]
+async fn redis_caches_successful_reads_by_chain_and_address_until_expiry() {
+    let redis_url = std::env::var("TEST_REDIS_URL").expect("set TEST_REDIS_URL");
+    let cache = RedisCache::new(&redis_url, 1).unwrap();
+    let namespace = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let requests = calls.clone();
+    let rpc = serve(Router::new().route(
+        "/",
+        post(move |Json(request): Json<Value>| {
+            let count = requests.fetch_add(1, Ordering::Relaxed) + 1;
+            async move {
+                let result = match request["method"].as_str().unwrap() {
+                    "eth_call" => format!("0x{count:064x}"),
+                    "eth_blockNumber" | "eth_getBalance" => format!("0x{count:x}"),
+                    method => panic!("unexpected method {method}"),
+                };
+                Json(json!({"id":request["id"],"jsonrpc":"2.0","result":result}))
+            }
+        }),
+    ))
+    .await;
+    let source = Counter::new(RootProvider::new_http(rpc.parse().unwrap()), Address::ZERO);
+    let eth = source
+        .clone()
+        .with_cache(cache.clone(), &format!("{namespace}:eth"));
+    let tron = source
+        .with_address_format(AddressFormat::Tron)
+        .with_cache(cache.clone(), &format!("{namespace}:tron"));
+    let url = serve(
+        routes::multi_router(
+            "eth",
+            HashMap::from([("eth".into(), eth), ("tron".into(), tron)]),
+        )
+        .unwrap(),
+    )
+    .await;
+    let client = http_client();
+    let account = Address::with_last_byte(1);
+    let other = Address::with_last_byte(2);
+    for (path, value) in [
+        ("/block".to_owned(), 1),
+        ("/chains/eth/block".to_owned(), 1),
+        ("/chains/tron/block".to_owned(), 2),
+        (format!("/balance/{account:#x}"), 3),
+        (format!("/chains/eth/balance/{account:#x}"), 3),
+        (format!("/balance/{other:#x}"), 4),
+        (format!("/token-balance/{other:#x}/{account:#x}"), 5),
+        (
+            format!("/chains/eth/token-balance/{other:#x}/{account:#x}"),
+            5,
+        ),
+        (format!("/token-balance/{account:#x}/{account:#x}"), 6),
+        (format!("/token-balance/{account:#x}/{other:#x}"), 7),
+        (
+            "/chains/tron/balance/TJRabPrwbZy45sbavfcjinPJC18kjpRTv8".to_owned(),
+            8,
+        ),
+        (
+            "/chains/tron/balance/415CBDD86A2FA8DC4BDDD8A8F69DBA48572EEC07FB".to_owned(),
+            8,
+        ),
+        ("/number".to_owned(), 9),
+        ("/number".to_owned(), 10),
+    ] {
+        assert_response(
+            &client,
+            &url,
+            &path,
+            StatusCode::OK,
+            json!(value.to_string()),
+        )
+        .await;
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 10);
+    let failed = mock_counter(MockReply::RpcError, Address::ZERO)
+        .await
+        .with_cache(cache, &format!("{namespace}:eth"));
+    assert_eq!(failed.get_block_number().await.unwrap(), 1);
+    assert!(failed.get_balance(Address::ZERO).await.is_err());
+    assert_response(
+        &client,
+        &url,
+        &format!("/balance/{:#x}", Address::ZERO),
+        StatusCode::OK,
+        json!("11"),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_response(&client, &url, "/block", StatusCode::OK, json!("12")).await;
 }
 
 #[tokio::test]

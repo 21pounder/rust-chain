@@ -7,7 +7,8 @@ rust-version = "1.93"
 [dependencies]
 alloy = { version = "2.1.1", default-features = false, features = ["std", "contract", "provider-http", "reqwest-native-tls"] }
 bs58 = { version = "0.5", features = ["check"] }
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+redis = { version = "1.8.5", default-features = false, features = ["tokio-native-tls-comp", "connection-manager"] }
 axum = "0.8"
 thiserror = "2"
 tracing = "0.1"
