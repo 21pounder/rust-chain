@@ -174,6 +174,52 @@ Redis 缓存 `/block`、`/balance/{address}` 和 `/token-balance/{token}/{addres
 
 限流按 TCP 直连来源 IP 统计，所有链和缓存命中请求共用额度。如果使用反向代理，经过同一代理 IP 的客户端共享额度。服务忽略转发头，返回 429 时附带 `Retry-After: 1`。
 
+### Docker 部署
+
+单链模式下，按前文设置 `RPC_URL` 和 `CONTRACT_ADDRESS`。RPC 地址需要能从容器内访问。在 Docker Desktop 上连接宿主机节点时，将 URL 中的 `127.0.0.1` 改为 `host.docker.internal`。
+
+```bash
+docker build -t rust-chain:local .
+docker run --rm -p 127.0.0.1:3000:3000 -e RPC_URL -e CONTRACT_ADDRESS rust-chain:local
+```
+
+使用 Compose 时，按多链配置示例准备 `.env.chains.json`。API 以 UID 10001 运行，需要有权限读取该文件。Compose 将文件只读挂载到容器中，可用 `CHAINS_FILE` 指定宿主机文件路径。构建上下文只包含 Cargo 清单、Rust 源码和 Counter ABI。
+
+```bash
+# 启动 API、Redis 和 Prometheus。只需 API 和 Redis 时可省略 --profile monitoring。
+docker compose --profile monitoring up -d --build --wait
+curl -fsS http://127.0.0.1:3000/health
+curl -fsS http://127.0.0.1:3000/ready
+curl -fsS http://127.0.0.1:3000/block
+curl -fsS http://127.0.0.1:3000/metrics
+docker compose logs --tail=100 api
+docker compose --profile monitoring down
+```
+
+Compose 默认将 API 和 Prometheus 绑定到宿主机的回环地址，端口分别由 `API_PORT`（默认 3000）和 `PROMETHEUS_PORT`（默认 9090）控制。Redis 仅在容器网络内提供服务。缓存和流量控制参数沿用上表中的环境变量。Docker 使用存活检查判断容器健康状态，停止服务时给 API 留出 10 秒来完成正在处理的请求。
+
+### 健康检查和 Prometheus 监控
+
+| GET 接口 | 行为 |
+|----------|------|
+| `/health` | 进程可以响应 HTTP 时返回 200 和 `{"status":"ok"}`。Docker 使用此接口检查存活状态。 |
+| `/ready` | 直接读取默认链的区块高度，支持 RPC 故障切换。成功时返回 200 和 `{"status":"ready"}`，失败、超时或并发已满时返回 503 和 `{"status":"unavailable"}`。 |
+| `/metrics` | 返回 Prometheus 文本格式的指标，抓取时无需访问 RPC 或 Redis。 |
+
+这三个接口免于业务查询的 IP 限流，也不计入 HTTP 请求指标。就绪检查跳过 Redis，占用默认链的一个 RPC 并发名额。通过反向代理对外开放业务接口时，将这三个运维接口限制在内网。
+
+[抓取配置](monitoring/prometheus.yml) 每 15 秒访问一次 `api:3000`。打开 [Prometheus 采集目标](http://127.0.0.1:9090/targets) 确认 `rust-chain` 状态为 UP。发起业务查询后，可以在[查询页面](http://127.0.0.1:9090/query) 分别查看请求速率、P95 延迟、处理中请求数、RPC 尝试次数和缓存事件速率。
+
+```promql
+sum by (route, status) (rate(rust_chain_http_requests_total[5m]))
+histogram_quantile(0.95, sum by (le, route) (rate(rust_chain_http_request_duration_seconds_bucket[5m])))
+rust_chain_http_requests_in_flight
+sum by (chain, endpoint, outcome) (rate(rust_chain_rpc_attempts_total[5m]))
+sum by (chain, event) (rate(rust_chain_cache_events_total[5m]))
+```
+
+路由标签使用路径模板。RPC 指标包含就绪检查，按配置的链名、从 1 开始的节点序号和结果（`success`、`error`、`timeout`）区分。Redis 事件包括命中、未命中、读取失败和写入失败（`hit`、`miss`、`read_error`、`write_error`）。计数器和直方图在首次发生相应事件后出现，每个 API 进程独立统计。
+
 ### API 集成测试
 
 ```bash
@@ -191,7 +237,7 @@ Anvil 测试需要在 `PATH` 中提供 `anvil` 和 `forge`。测试启动独立�
 
 ### 持续集成
 
-[CI 工作流](.github/workflows/ci.yml) 在创建或更新 PR、向 `main` 推送时自动运行，也可以在 GitHub Actions 页面手动触发。它使用 Rust 1.93.0 执行格式检查、Clippy、构建以及模拟 RPC、Redis 和 Anvil 测试，并通过 Foundry 检查合约格式、编译合约和运行测试。测试使用本地网络，无需 RPC 凭证。
+[CI 工作流](.github/workflows/ci.yml) 在创建或更新 PR、向 `main` 推送时自动运行，也可以在 GitHub Actions 页面手动触发。它使用 Rust 1.93.0 执行格式检查、Clippy、构建以及模拟 RPC、Redis 和 Anvil 测试，并通过 Foundry 检查合约格式、编译合约和运行测试。独立的容器任务会构建 Docker 镜像、启动 Compose 服务，在 RPC 离线时验证探针及 Prometheus 错误指标。测试无需 RPC 凭证。
 
 ### 智能合约开发
 
@@ -221,7 +267,8 @@ cd contracts && forge script script/Counter.s.sol --rpc-url http://127.0.0.1:854
 ```
 rust-chain/
 ├── src/
-│   ├── main.rs          # 程序入口
+│   ├── main.rs          # 程序入口和优雅关机
+│   ├── monitoring.rs    # 存活检查、就绪检查和 Prometheus 指标
 │   ├── config.rs        # 多链配置
 │   ├── address.rs       # EVM 和 TRON 地址解析
 │   ├── lib.rs           # 模块导出
@@ -234,6 +281,9 @@ rust-chain/
 │   ├── src/Counter.sol   # Solidity 智能合约
 │   ├── test/Counter.t.sol# 合约测试（单元 + 模糊）
 │   └── script/Counter.s.sol # 部署脚本
+├── Dockerfile           # 多阶段构建和非 root 运行环境
+├── compose.yaml         # API、Redis 和可选的 Prometheus
+├── monitoring/prometheus.yml # Prometheus 抓取配置
 ├── Cargo.toml
 └── foundry.toml
 ```

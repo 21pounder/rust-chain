@@ -1,0 +1,46 @@
+services:
+  api:
+    build: .
+    environment:
+      CHAINS_CONFIG_FILE: /etc/rust-chain/chains.json
+      REDIS_URL: redis://redis:6379/0
+      CACHE_TTL_SECS: ${CACHE_TTL_SECS:-3}
+      RPC_MAX_CONCURRENCY: ${RPC_MAX_CONCURRENCY:-32}
+      RATE_LIMIT_PER_SECOND: ${RATE_LIMIT_PER_SECOND:-60}
+    volumes:
+      - type: bind
+        source: ${CHAINS_FILE:-./.env.chains.json}
+        target: /etc/rust-chain/chains.json
+        read_only: true
+        bind:
+          create_host_path: false
+    ports:
+      - "127.0.0.1:${API_PORT:-3000}:3000"
+    restart: unless-stopped
+    stop_grace_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    profiles: [monitoring]
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  prometheus-data:

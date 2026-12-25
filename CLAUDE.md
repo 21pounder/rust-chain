@@ -25,7 +25,9 @@ Rust HTTP API (Axum) that reads Counter contract state, native and token balance
 - `src/cache.rs` — Optional Redis cache for block height, native and token balances, configured by `REDIS_URL` and `CACHE_TTL_SECS` (default 3 seconds). Cache failures bypass Redis.
 - `src/rate_limit.rs` — Per-peer IP request limiting across all routes, controlled by `RATE_LIMIT_PER_SECOND` (default 60, zero disables it).
 - `src/routes.rs` — Defines the default-chain and named-chain routes, validates query parameters, and returns JSON errors. Both route forms share the per-chain `RPC_MAX_CONCURRENCY` limit (default 32).
-- `src/main.rs` — Assembles the provider and router, then starts the HTTP server.
+- `src/monitoring.rs` — Exposes local liveness (`/health`), an uncached default-chain RPC probe (`/ready`) and per-router Prometheus metrics (`/metrics`). These endpoints bypass the query rate limit. Use route templates and configured chain names for labels.
+- `src/main.rs` — Assembles the provider and router, starts the server and drains requests on Ctrl+C or SIGTERM (Unix).
+- `Dockerfile` and `compose.yaml` — Non-root API, Redis and optional Prometheus. Prepare `.env.chains.json`, then run `docker compose --profile monitoring up --build --wait`.
 - `contracts/` — Foundry project containing the Counter Solidity contract, tests, and deployment script.
 
 ## Key Details

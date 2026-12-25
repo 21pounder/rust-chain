@@ -1,5 +1,6 @@
 use std::{fmt::Display, future::Future, str::FromStr, time::Duration};
 
+use crate::monitoring::ChainMetrics;
 use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use tokio::time::timeout;
 
@@ -32,11 +33,17 @@ impl RedisCache {
     pub(crate) async fn read<T, E>(
         &self,
         key: String,
+        metrics: Option<&ChainMetrics>,
         query: impl Future<Output = Result<T, E>>,
     ) -> Result<T, E>
     where
         T: FromStr + Display,
     {
+        let record = |event| {
+            if let Some(metrics) = metrics {
+                metrics.cache_event(event);
+            }
+        };
         let mut connection = self.connection.clone();
         let mut get = redis::cmd("GET");
         get.arg(&key);
@@ -51,16 +58,19 @@ impl RedisCache {
                     && raw.bytes().all(|byte| byte.is_ascii_digit())
                     && let Ok(value) = raw.parse::<T>()
                 {
+                    record("hit");
                     return Ok(value);
                 }
             }
             Ok(Ok(None)) => {}
             _ => {
+                record("read_error");
                 tracing::debug!("Redis read failed, bypassing cache");
                 return query.await;
             }
         }
 
+        record("miss");
         let value = query.await?;
         let mut set = redis::cmd("SET");
         set.arg(key)
@@ -71,6 +81,7 @@ impl RedisCache {
             timeout(CACHE_TIMEOUT, set.query_async::<()>(&mut connection)).await,
             Ok(Ok(()))
         ) {
+            record("write_error");
             tracing::debug!("Redis write failed, returning RPC result");
         }
         Ok(value)

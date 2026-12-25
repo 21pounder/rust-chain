@@ -60,7 +60,7 @@ jobs:
 
       - name: Run Redis integration test
         env:
-          TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.redis.ports[6379] }}/
+          TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.redis.ports['6379'] }}/
         run: cargo test --locked --test api redis_caches_successful_reads_by_chain_and_address_until_expiry -- --ignored
 
       - name: Install Foundry
@@ -70,6 +70,59 @@ jobs:
 
       - name: Run Anvil integration test
         run: cargo test --locked --test api serves_deployed_counter_state_on_anvil -- --ignored
+
+  containers:
+    name: Docker Compose and Prometheus smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      COMPOSE_PROFILES: monitoring
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Build and start the local stack
+        run: |
+          # An offline RPC lets us exercise the failure path without credentials.
+          cat > .env.chains.json <<'JSON'
+          {
+            "default_chain": "local",
+            "chains": {
+              "local": {
+                "rpc_url": "http://127.0.0.1:8545",
+                "contract_address": "0x0000000000000000000000000000000000000001"
+              }
+            }
+          }
+          JSON
+          docker compose config --quiet
+          docker compose build api
+          docker compose up --no-build --wait --wait-timeout 120
+
+      - name: Check probes, API errors and live Prometheus scraping
+        run: |
+          curl -fsS http://127.0.0.1:3000/health | jq -e '.status == "ok"'
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/ready)" = 503
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/block)" = 502
+          curl -fsS http://127.0.0.1:3000/metrics | docker compose exec -T prometheus /bin/promtool check metrics
+          for attempt in {1..25}; do
+            if curl -fsSG http://127.0.0.1:9090/api/v1/query \
+              --data-urlencode 'query=rust_chain_http_requests_total{job="rust-chain",route="/block",status="502"}' \
+              | jq -e 'any(.data.result[]; (.value[1] | tonumber) >= 1)'; then
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
+
+      - name: Print container logs on failure
+        if: failure()
+        run: docker compose logs --no-color --tail=100
+
+      - name: Stop the test stack
+        if: always()
+        run: docker compose down --volumes
 
   solidity:
     name: Solidity checks and contract tests
