@@ -22,7 +22,9 @@ Rust HTTP API (Axum) that reads Counter contract state, native and token balance
 - `src/config.rs` — Reads multi-chain configuration from `CHAINS_CONFIG_FILE` (each chain uses `rpc_url` or `rpc_urls`) or single-chain `RPC_URL` and `CONTRACT_ADDRESS`, plus optional `LISTEN_ADDR` (default `127.0.0.1:3000`).
 - `src/address.rs` — Parses EVM and TRON account and contract addresses for configuration and HTTP queries.
 - `src/counter.rs` — Reads chain state through Alloy, with ordered RPC failover and a shared five-second deadline per query. Uses Counter bindings from `src/counter.json` and typed token `balanceOf` bindings. Transaction and block queries preserve upstream JSON objects.
-- `src/routes.rs` — Defines the default-chain and named-chain routes, validates query parameters, and returns JSON errors with HTTP 400, 404, 502 or 504.
+- `src/cache.rs` — Optional Redis cache for block height, native and token balances, configured by `REDIS_URL` and `CACHE_TTL_SECS` (default 3 seconds). Cache failures bypass Redis.
+- `src/rate_limit.rs` — Per-peer IP request limiting across all routes, controlled by `RATE_LIMIT_PER_SECOND` (default 60, zero disables it).
+- `src/routes.rs` — Defines the default-chain and named-chain routes, validates query parameters, and returns JSON errors. Both route forms share the per-chain `RPC_MAX_CONCURRENCY` limit (default 32).
 - `src/main.rs` — Assembles the provider and router, then starts the HTTP server.
 - `contracts/` — Foundry project containing the Counter Solidity contract, tests, and deployment script.
 

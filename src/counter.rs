@@ -1,4 +1,4 @@
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{fmt::Display, future::Future, str::FromStr, sync::Arc, time::Duration};
 
 use alloy::{
     contract,
@@ -9,11 +9,16 @@ use alloy::{
 };
 use serde_json::{Map, Value};
 use thiserror::Error;
-use tokio::time::{Instant, timeout_at};
+use tokio::{
+    sync::Semaphore,
+    time::{Instant, timeout_at},
+};
 
 use crate::address::{AddressFormat, InvalidAddress};
+use crate::cache::RedisCache;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DEFAULT_RPC_CONCURRENCY: usize = 32;
 
 sol!(
     #[sol(rpc)]
@@ -34,6 +39,8 @@ pub struct Counter {
     pub contract: CounterContract::CounterContractInstance<RootProvider>,
     fallbacks: Arc<[RootProvider]>,
     address_format: AddressFormat,
+    permits: Arc<Semaphore>,
+    cache: Option<(RedisCache, Arc<str>)>,
 }
 
 #[derive(Debug, Error)]
@@ -44,6 +51,8 @@ pub enum RpcError {
     Provider(#[from] TransportError),
     #[error("RPC request timed out")]
     Timeout,
+    #[error("chain RPC concurrency limit reached")]
+    Busy,
 }
 
 impl Counter {
@@ -54,11 +63,29 @@ impl Counter {
             contract,
             fallbacks: Arc::default(),
             address_format: AddressFormat::default(),
+            permits: Arc::new(Semaphore::new(DEFAULT_RPC_CONCURRENCY)),
+            cache: None,
         }
     }
 
     pub fn with_fallbacks(mut self, providers: Vec<RootProvider>) -> Self {
         self.fallbacks = providers.into();
+        self
+    }
+
+    pub fn with_rpc_limit(mut self, limit: usize) -> Result<Self, String> {
+        if !(1..=Semaphore::MAX_PERMITS).contains(&limit) {
+            return Err(format!(
+                "RPC_MAX_CONCURRENCY must be between 1 and {}",
+                Semaphore::MAX_PERMITS
+            ));
+        }
+        self.permits = Arc::new(Semaphore::new(limit));
+        Ok(self)
+    }
+
+    pub fn with_cache(mut self, cache: RedisCache, namespace: &str) -> Self {
+        self.cache = Some((cache, namespace.into()));
         self
     }
 
@@ -83,13 +110,21 @@ impl Counter {
     }
 
     pub async fn get_block_number(&self) -> Result<u64, RpcError> {
-        self.query_rpc(|provider| async move { provider.get_block_number().await })
-            .await
+        self.cached(
+            || "block".to_owned(),
+            self.query_rpc(|provider| async move { provider.get_block_number().await }),
+        )
+        .await
     }
 
     pub async fn get_balance(&self, address: Address) -> Result<U256, RpcError> {
-        self.query_rpc(move |provider| async move { provider.get_balance(address).latest().await })
-            .await
+        self.cached(
+            || format!("balance:{address:#x}"),
+            self.query_rpc(
+                move |provider| async move { provider.get_balance(address).latest().await },
+            ),
+        )
+        .await
     }
 
     pub async fn get_token_balance(
@@ -97,13 +132,31 @@ impl Counter {
         token: Address,
         account: Address,
     ) -> Result<U256, RpcError> {
-        self.query_rpc(move |provider| async move {
-            FungibleToken::new(token, provider)
-                .balanceOf(account)
-                .call()
-                .await
-        })
+        self.cached(
+            || format!("token-balance:{token:#x}:{account:#x}"),
+            self.query_rpc(move |provider| async move {
+                FungibleToken::new(token, provider)
+                    .balanceOf(account)
+                    .call()
+                    .await
+            }),
+        )
         .await
+    }
+
+    async fn cached<T: FromStr + Display>(
+        &self,
+        key: impl FnOnce() -> String,
+        query: impl Future<Output = Result<T, RpcError>>,
+    ) -> Result<T, RpcError> {
+        match &self.cache {
+            Some((cache, namespace)) => {
+                cache
+                    .read(format!("rust-chain:v1:{namespace}:{}", key()), query)
+                    .await
+            }
+            None => query.await,
+        }
     }
 
     // Return the RPC objects so fields from different EVM-compatible chains are preserved.
@@ -140,6 +193,8 @@ impl Counter {
         E: Into<RpcError>,
         F: Future<Output = Result<T, E>> + Send,
     {
+        // Clones serving the default and named routes share one permit pool per chain.
+        let _permit = self.permits.try_acquire().map_err(|_| RpcError::Busy)?;
         let deadline = Instant::now() + RPC_TIMEOUT;
         let endpoint_count = 1 + self.fallbacks.len();
         let mut last_error = None;

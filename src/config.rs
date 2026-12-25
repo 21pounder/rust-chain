@@ -1,7 +1,11 @@
 use std::{collections::HashMap, env, fs, net::SocketAddr};
 
-use alloy::providers::RootProvider;
-use rust_chain::{address::AddressFormat, counter::Counter};
+use alloy::{primitives::keccak256, providers::RootProvider};
+use rust_chain::{
+    address::AddressFormat,
+    cache::RedisCache,
+    counter::{Counter, DEFAULT_RPC_CONCURRENCY},
+};
 use serde::Deserialize;
 use url::Url;
 
@@ -17,7 +21,7 @@ struct ChainConfig {
 }
 
 impl ChainConfig {
-    fn build_counter(&self) -> Result<Counter, String> {
+    fn build_counter(&self, name: &str, cache: Option<&RedisCache>) -> Result<Counter, String> {
         let address = self
             .address_format
             .parse(&self.contract_address)
@@ -42,9 +46,15 @@ impl ChainConfig {
             .collect::<Result<Vec<_>, String>>()?
             .into_iter();
         let primary = providers.next().expect("at least one RPC URL is required");
-        Ok(Counter::new(primary, address)
+        let mut counter = Counter::new(primary, address)
             .with_fallbacks(providers.collect())
-            .with_address_format(self.address_format))
+            .with_address_format(self.address_format);
+        if let Some(cache) = cache {
+            // Separate deployments without embedding RPC credentials in Redis keys.
+            let namespace = format!("{name}:{:x}", keccak256(urls[0].as_bytes()));
+            counter = counter.with_cache(cache.clone(), &namespace);
+        }
+        Ok(counter)
     }
 }
 
@@ -84,7 +94,11 @@ impl ChainsConfig {
         }
     }
 
-    pub(crate) fn build_counters(&self) -> Result<HashMap<String, Counter>, String> {
+    pub(crate) fn build_counters(
+        &self,
+        concurrency: usize,
+        cache: Option<&RedisCache>,
+    ) -> Result<HashMap<String, Counter>, String> {
         if !self.chains.contains_key(&self.default_chain) {
             return Err("default_chain must name a configured chain".into());
         }
@@ -99,7 +113,8 @@ impl ChainsConfig {
                     return Err(format!("Invalid chain name: {name}"));
                 }
                 let counter = chain
-                    .build_counter()
+                    .build_counter(name, cache)
+                    .and_then(|counter| counter.with_rpc_limit(concurrency))
                     .map_err(|error| format!("Chain {name}: {error}"))?;
                 Ok((name.clone(), counter))
             })
@@ -110,6 +125,17 @@ impl ChainsConfig {
 pub(crate) struct Config {
     pub(crate) networks: ChainsConfig,
     pub(crate) listen_addr: SocketAddr,
+    pub(crate) cache: Option<RedisCache>,
+    pub(crate) rpc_concurrency: usize,
+    pub(crate) rate_limit: u32,
+}
+
+fn setting<T: std::str::FromStr>(name: &str, default: T) -> Result<T, String> {
+    match env::var(name) {
+        Ok(value) => value.parse().map_err(|_| format!("Invalid {name}")),
+        Err(env::VarError::NotPresent) => Ok(default),
+        Err(error) => Err(format!("{name}: {error}")),
+    }
 }
 
 impl Config {
@@ -123,9 +149,18 @@ impl Config {
         .parse::<SocketAddr>()
         .map_err(|error| format!("Invalid LISTEN_ADDR: {error}"))?;
 
+        let ttl = setting("CACHE_TTL_SECS", 3)?;
+        let cache = match env::var("REDIS_URL") {
+            Ok(url) => Some(RedisCache::new(&url, ttl)?),
+            Err(env::VarError::NotPresent) => None,
+            Err(_) => return Err("Invalid REDIS_URL".into()),
+        };
         Ok(Self {
             networks,
             listen_addr,
+            cache,
+            rpc_concurrency: setting("RPC_MAX_CONCURRENCY", DEFAULT_RPC_CONCURRENCY)?,
+            rate_limit: setting("RATE_LIMIT_PER_SECOND", 60)?,
         })
     }
 }
@@ -139,7 +174,11 @@ mod tests {
     fn rejects_missing_default_chain() {
         let config: ChainsConfig =
             serde_json::from_str(r#"{"default_chain":"ethereum","chains":{}}"#).unwrap();
-        assert!(config.build_counters().is_err());
+        assert!(
+            config
+                .build_counters(DEFAULT_RPC_CONCURRENCY, None)
+                .is_err()
+        );
     }
 
     #[test]
@@ -155,13 +194,13 @@ mod tests {
                 r#"{{{rpc_fields},"contract_address":"0x0000000000000000000000000000000000000001"}}"#
             ))
             .unwrap();
-            assert!(config.build_counter().is_err(), "{rpc_fields}");
+            assert!(config.build_counter("test", None).is_err(), "{rpc_fields}");
         }
         let config: ChainConfig = serde_json::from_str(
             r#"{"contract_address":"0x0000000000000000000000000000000000000001"}"#,
         )
         .unwrap();
-        assert!(config.build_counter().is_err());
+        assert!(config.build_counter("test", None).is_err());
     }
 
     #[test]
@@ -183,7 +222,9 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let counters = config.build_counters().unwrap();
+        let counters = config
+            .build_counters(DEFAULT_RPC_CONCURRENCY, None)
+            .unwrap();
         assert_eq!(
             *counters["ethereum"].contract.address(),
             Address::with_last_byte(1)

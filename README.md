@@ -79,7 +79,9 @@ Each query has a five-second deadline across all RPC attempts. Errors return a J
 | `404 Not Found` | `chain_not_found` | The requested chain name is absent from the configuration |
 | `404 Not Found` | `transaction_not_found` | The first successful RPC response is null for the transaction |
 | `404 Not Found` | `block_not_found` | The first successful RPC response is null for the block |
+| `429 Too Many Requests` | `rate_limited` | The peer IP exceeded the request limit. Retry after one second |
 | `502 Bad Gateway` | `rpc_error` | All RPC attempts failed without timing out |
+| `503 Service Unavailable` | `rpc_busy` | The selected chain has no free RPC slots |
 | `504 Gateway Timeout` | `rpc_timeout` | No attempt succeeded and at least one timed out, or the query deadline was reached |
 
 ## Getting Started
@@ -152,6 +154,23 @@ For each chain, configure either a single `rpc_url` or a non-empty `rpc_urls` ar
 
 Each read starts with the primary endpoint. If an RPC request fails, returns an invalid contract result, or times out, the service tries the next endpoint. Each endpoint is attempted at most once per query, with the remaining five-second budget divided among the remaining endpoints. A successful response ends the query immediately. The next request starts with the primary endpoint again. Failover is independent for each configured chain.
 
+### Caching and traffic limits
+
+These environment variables apply in both single-chain and multi-chain modes.
+
+| Variable | Default | Behavior |
+|----------|---------|----------|
+| `REDIS_URL` | Unset | Optional Redis connection, e.g. `redis://127.0.0.1:6379/0` |
+| `CACHE_TTL_SECS` | `3` | Cache lifetime in seconds, from 1 to 3600 |
+| `RPC_MAX_CONCURRENCY` | `32` | Maximum simultaneous RPC queries per chain per process, minimum 1 |
+| `RATE_LIMIT_PER_SECOND` | `60` | Requests per peer IP per process in a fixed one-second window. Set to `0` to disable |
+
+Redis caches successful reads of `/block`, `/balance/{address}` and `/token-balance/{token}/{address}` for the configured TTL. The default and named routes share entries. Keys distinguish the chain name, primary RPC URL fingerprint, query type and normalized addresses. Counter values, transaction objects, block details and errors always bypass the cache.
+
+Without `REDIS_URL`, reads go directly to RPC. Redis reads and writes each have a separate 50 ms timeout. If Redis is unavailable, the service continues querying RPC. A cache hit uses no RPC slot. On a miss, the chain holds one slot across all failover attempts and rejects excess queries immediately with HTTP 503.
+
+The HTTP limit counts cache hits and all chains together for the direct TCP peer. Behind a reverse proxy, clients sharing the proxy IP share a quota. Forwarded headers are ignored. A 429 response includes `Retry-After: 1`.
+
 ### API Integration Tests
 
 ```bash
@@ -160,13 +179,16 @@ cargo test --locked
 
 # Deploy Counter on a local Anvil node and query it through the HTTP API
 cargo test --locked --test api serves_deployed_counter_state_on_anvil -- --ignored
+
+# Run against a dedicated local test Redis instance
+TEST_REDIS_URL=redis://127.0.0.1:6379/0 cargo test --locked --test api redis_caches -- --ignored
 ```
 
 The Anvil test requires `anvil` and `forge` on `PATH`. It starts its own local node, deploys Counter and a token balance fixture, and checks wallet, token, transaction and block queries, including failover to the real node.
 
 ### Continuous Integration
 
-The [CI workflow](.github/workflows/ci.yml) runs on pull requests, pushes to `main`, and manual runs from the GitHub Actions tab. It builds the project using Rust 1.93.0, checks Rust formatting and Clippy, and runs the mock RPC and Anvil tests. Foundry checks Solidity formatting, builds the contracts, and runs the contract tests. Both jobs use local test networks and require no RPC credentials.
+The [CI workflow](.github/workflows/ci.yml) runs on pull requests, pushes to `main`, and manual runs from the GitHub Actions tab. It builds the project using Rust 1.93.0, checks Rust formatting and Clippy, and runs the mock RPC, Redis and Anvil tests. Foundry checks Solidity formatting, builds the contracts, and runs the contract tests. Both jobs use local test networks and require no RPC credentials.
 
 ### Smart Contract Development
 
@@ -200,7 +222,9 @@ rust-chain/
 │   ├── config.rs        # Network configuration
 │   ├── address.rs       # EVM and TRON address parsing
 │   ├── lib.rs           # Module exports
-│   ├── counter.rs       # Chain queries, contract bindings and RPC failover
+│   ├── cache.rs         # Optional Redis cache for numeric reads
+│   ├── rate_limit.rs    # Per-IP HTTP request limits
+│   ├── counter.rs       # Chain queries, concurrency control and RPC failover
 │   ├── routes.rs        # Axum HTTP handlers + error types
 │   └── counter.json     # Contract ABI definition
 ├── contracts/
