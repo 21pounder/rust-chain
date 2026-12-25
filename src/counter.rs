@@ -16,6 +16,7 @@ use tokio::{
 
 use crate::address::{AddressFormat, InvalidAddress};
 use crate::cache::RedisCache;
+use crate::monitoring::ChainMetrics;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_RPC_CONCURRENCY: usize = 32;
@@ -41,6 +42,7 @@ pub struct Counter {
     address_format: AddressFormat,
     permits: Arc<Semaphore>,
     cache: Option<(RedisCache, Arc<str>)>,
+    metrics: Option<Arc<ChainMetrics>>,
 }
 
 #[derive(Debug, Error)]
@@ -65,7 +67,13 @@ impl Counter {
             address_format: AddressFormat::default(),
             permits: Arc::new(Semaphore::new(DEFAULT_RPC_CONCURRENCY)),
             cache: None,
+            metrics: None,
         }
+    }
+
+    pub(crate) fn with_metrics(mut self, metrics: Arc<ChainMetrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
     }
 
     pub fn with_fallbacks(mut self, providers: Vec<RootProvider>) -> Self {
@@ -110,11 +118,14 @@ impl Counter {
     }
 
     pub async fn get_block_number(&self) -> Result<u64, RpcError> {
-        self.cached(
-            || "block".to_owned(),
-            self.query_rpc(|provider| async move { provider.get_block_number().await }),
-        )
-        .await
+        self.cached(|| "block".to_owned(), self.probe_block_number())
+            .await
+    }
+
+    // Readiness must reach an RPC node even when Redis has a recent height.
+    pub(crate) async fn probe_block_number(&self) -> Result<u64, RpcError> {
+        self.query_rpc(|provider| async move { provider.get_block_number().await })
+            .await
     }
 
     pub async fn get_balance(&self, address: Address) -> Result<U256, RpcError> {
@@ -152,7 +163,11 @@ impl Counter {
         match &self.cache {
             Some((cache, namespace)) => {
                 cache
-                    .read(format!("rust-chain:v1:{namespace}:{}", key()), query)
+                    .read(
+                        format!("rust-chain:v1:{namespace}:{}", key()),
+                        self.metrics.as_deref(),
+                        query,
+                    )
                     .await
             }
             None => query.await,
@@ -211,18 +226,26 @@ impl Counter {
             // Give each remaining endpoint a share of the unused request budget.
             let remaining_endpoints = endpoint_count - index;
             let attempt_deadline = now + (deadline - now).div_f64(remaining_endpoints as f64);
-            let attempt_timed_out =
-                match timeout_at(attempt_deadline, query(provider.clone())).await {
-                    Ok(Ok(value)) => return Ok(value),
-                    Ok(Err(error)) => {
-                        last_error = Some(error.into());
-                        false
-                    }
-                    Err(_) => {
-                        timed_out = true;
-                        true
-                    }
+            let result = timeout_at(attempt_deadline, query(provider.clone())).await;
+            if let Some(metrics) = &self.metrics {
+                let outcome = match &result {
+                    Ok(Ok(_)) => "success",
+                    Ok(Err(_)) => "error",
+                    Err(_) => "timeout",
                 };
+                metrics.attempt(index + 1, outcome);
+            }
+            let attempt_timed_out = match result {
+                Ok(Ok(value)) => return Ok(value),
+                Ok(Err(error)) => {
+                    last_error = Some(error.into());
+                    false
+                }
+                Err(_) => {
+                    timed_out = true;
+                    true
+                }
+            };
             if remaining_endpoints > 1 {
                 tracing::warn!(
                     endpoint = index + 1,

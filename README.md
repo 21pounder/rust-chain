@@ -171,6 +171,52 @@ Without `REDIS_URL`, reads go directly to RPC. Redis reads and writes each have 
 
 The HTTP limit counts cache hits and all chains together for the direct TCP peer. Behind a reverse proxy, clients sharing the proxy IP share a quota. Forwarded headers are ignored. A 429 response includes `Retry-After: 1`.
 
+### Docker deployment
+
+For a single chain, set `RPC_URL` and `CONTRACT_ADDRESS` as above. Use a URL reachable from the container. For a node running on the Docker Desktop host, use `host.docker.internal` in place of `127.0.0.1`.
+
+```bash
+docker build -t rust-chain:local .
+docker run --rm -p 127.0.0.1:3000:3000 -e RPC_URL -e CONTRACT_ADDRESS rust-chain:local
+```
+
+For the full stack, create `.env.chains.json` using the multi-chain example. The API runs as UID 10001 and needs read access to this file. Compose mounts it read-only. Set `CHAINS_FILE` to override its host path. The build context includes the Cargo manifests, Rust sources and Counter ABI.
+
+```bash
+# API + Redis + Prometheus. Omit --profile monitoring to skip Prometheus.
+docker compose --profile monitoring up -d --build --wait
+curl -fsS http://127.0.0.1:3000/health
+curl -fsS http://127.0.0.1:3000/ready
+curl -fsS http://127.0.0.1:3000/block
+curl -fsS http://127.0.0.1:3000/metrics
+docker compose logs --tail=100 api
+docker compose --profile monitoring down
+```
+
+Compose publishes the API and Prometheus on loopback at `API_PORT` (3000) and `PROMETHEUS_PORT` (9090). Redis runs on the internal network. The [cache and traffic settings](#caching-and-traffic-limits) above control the TTL and limits. Docker checks liveness and allows ten seconds for the API to drain active requests on shutdown.
+
+### Health checks and Prometheus
+
+| GET endpoint | Behavior |
+|--------------|----------|
+| `/health` | Returns 200 with `{"status":"ok"}` when the server can respond. Docker uses this local check. |
+| `/ready` | Reads the default chain's block height directly from RPC, including failover. Returns 200 with `{"status":"ready"}`, or 503 with `{"status":"unavailable"}` on failure, timeout or saturation. |
+| `/metrics` | Exposes Prometheus text format. Scrapes require no RPC or Redis connection. |
+
+These three routes bypass the query IP quota and HTTP request statistics. Readiness uses one default-chain RPC slot and bypasses Redis. Keep operational routes internal when publishing the query API through a reverse proxy.
+
+The [scrape configuration](monitoring/prometheus.yml) polls `api:3000` every 15 seconds. Open [Prometheus targets](http://127.0.0.1:9090/targets) and check that `rust-chain` is up. Run these queries in the [query UI](http://127.0.0.1:9090/query) after sending traffic:
+
+```promql
+sum by (route, status) (rate(rust_chain_http_requests_total[5m]))
+histogram_quantile(0.95, sum by (le, route) (rate(rust_chain_http_request_duration_seconds_bucket[5m])))
+rust_chain_http_requests_in_flight
+sum by (chain, endpoint, outcome) (rate(rust_chain_rpc_attempts_total[5m]))
+sum by (chain, event) (rate(rust_chain_cache_events_total[5m]))
+```
+
+Route labels use templates. RPC attempts include readiness probes and use the configured chain name, a one-based endpoint index and `success`, `error` or `timeout`. Redis reports `hit`, `miss`, `read_error` and `write_error`. Counters and histograms appear after the first matching event. Metrics are local to each API process.
+
 ### API Integration Tests
 
 ```bash
@@ -188,7 +234,7 @@ The Anvil test requires `anvil` and `forge` on `PATH`. It starts its own local n
 
 ### Continuous Integration
 
-The [CI workflow](.github/workflows/ci.yml) runs on pull requests, pushes to `main`, and manual runs from the GitHub Actions tab. It builds the project using Rust 1.93.0, checks Rust formatting and Clippy, and runs the mock RPC, Redis and Anvil tests. Foundry checks Solidity formatting, builds the contracts, and runs the contract tests. Both jobs use local test networks and require no RPC credentials.
+The [CI workflow](.github/workflows/ci.yml) runs on pull requests, pushes to `main`, and manual runs from the GitHub Actions tab. It builds the project using Rust 1.93.0, checks Rust formatting and Clippy, and runs the mock RPC, Redis and Anvil tests. Foundry checks Solidity formatting, builds the contracts, and runs the contract tests. A separate job builds the Docker image, starts the Compose stack with an offline RPC and verifies that Prometheus records the API error. Tests require no RPC credentials.
 
 ### Smart Contract Development
 
@@ -218,7 +264,8 @@ cd contracts && forge script script/Counter.s.sol --rpc-url http://127.0.0.1:854
 ```
 rust-chain/
 ├── src/
-│   ├── main.rs          # Entry point
+│   ├── main.rs          # Entry point and graceful shutdown
+│   ├── monitoring.rs    # Liveness, readiness and Prometheus instrumentation
 │   ├── config.rs        # Network configuration
 │   ├── address.rs       # EVM and TRON address parsing
 │   ├── lib.rs           # Module exports
@@ -231,6 +278,9 @@ rust-chain/
 │   ├── src/Counter.sol   # Solidity smart contract
 │   ├── test/Counter.t.sol# Contract tests (unit + fuzz)
 │   └── script/Counter.s.sol # Deployment script
+├── Dockerfile           # Multi-stage build and non-root runtime
+├── compose.yaml         # API, Redis and optional Prometheus
+├── monitoring/prometheus.yml # Scrape configuration
 ├── Cargo.toml
 └── foundry.toml
 ```

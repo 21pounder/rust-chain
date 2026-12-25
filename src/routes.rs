@@ -13,9 +13,17 @@ use thiserror::Error;
 use crate::{
     address::InvalidAddress,
     counter::{Counter, RpcError},
+    monitoring::{self, Metrics},
+    rate_limit::with_rate_limit,
 };
 
 pub fn router(counter: Counter) -> Router {
+    let metrics = Metrics::new();
+    let counter = counter.with_metrics(metrics.for_chain("default"));
+    monitoring::attach(query_router(counter.clone()), counter, metrics)
+}
+
+fn query_router(counter: Counter) -> Router {
     Router::new()
         .route("/number", get(handle_number))
         .route("/block", get(handle_block_number))
@@ -33,11 +41,27 @@ pub fn multi_router(
     default_chain: &str,
     counters: HashMap<String, Counter>,
 ) -> Result<Router, String> {
+    multi_router_with_limit(default_chain, counters, 0)
+}
+
+pub fn multi_router_with_limit(
+    default_chain: &str,
+    counters: HashMap<String, Counter>,
+    rate_limit: u32,
+) -> Result<Router, String> {
+    let metrics = Metrics::new();
+    let counters: HashMap<_, _> = counters
+        .into_iter()
+        .map(|(name, counter)| {
+            let counter = counter.with_metrics(metrics.for_chain(&name));
+            (name, counter)
+        })
+        .collect();
     let default_counter = counters
         .get(default_chain)
         .cloned()
         .ok_or_else(|| "default_chain must name a configured chain".to_owned())?;
-    Ok(Router::new()
+    let queries = Router::new()
         .route("/chains/{chain}/number", get(handle_chain_number))
         .route("/chains/{chain}/block", get(handle_chain_block))
         .route(
@@ -57,7 +81,12 @@ pub fn multi_router(
             get(handle_chain_block_details),
         )
         .layer(Extension(Arc::new(counters)))
-        .merge(router(default_counter)))
+        .merge(query_router(default_counter.clone()));
+    Ok(monitoring::attach(
+        with_rate_limit(queries, rate_limit),
+        default_counter,
+        metrics,
+    ))
 }
 
 #[derive(Debug, Error)]

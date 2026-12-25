@@ -16,10 +16,7 @@ use alloy::{
 };
 use axum::{Json, Router, extract::State, routing::post};
 use reqwest::{Client, StatusCode, header::CONTENT_TYPE};
-use rust_chain::{
-    address::AddressFormat, cache::RedisCache, counter::Counter, rate_limit::with_rate_limit,
-    routes,
-};
+use rust_chain::{address::AddressFormat, cache::RedisCache, counter::Counter, routes};
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::Notify};
 
@@ -187,11 +184,129 @@ fn http_client() -> Client {
         .unwrap()
 }
 
+async fn scrape_metrics(url: &str) -> String {
+    let response = http_client()
+        .get(format!("{url}/metrics"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert!(
+        response.headers()[CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/plain; version=0.0.4")
+    );
+    response.text().await.unwrap()
+}
+
+#[tokio::test]
+async fn liveness_is_local_and_readiness_checks_the_default_rpc_with_failover() {
+    let failing = mock_counter(MockReply::RpcError, Address::ZERO).await;
+    let client = http_client();
+    let url = start_api(failing.clone()).await;
+    assert_response(
+        &client,
+        &url,
+        "/health",
+        StatusCode::OK,
+        json!({"status":"ok"}),
+    )
+    .await;
+    assert!(
+        !scrape_metrics(&url)
+            .await
+            .contains("rust_chain_rpc_attempts_total")
+    );
+    for path in ["/health", "/ready"] {
+        let probe = client.head(format!("{url}{path}")).send().await.unwrap();
+        assert_eq!(probe.headers()["cache-control"], "no-store", "{path}");
+    }
+    assert_response(
+        &client,
+        &url,
+        "/ready",
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"status":"unavailable"}),
+    )
+    .await;
+
+    let success = mock_provider(MockReply::Success {
+        number: U256::ZERO,
+        block: 0,
+        contract: Address::ZERO,
+    })
+    .await;
+    let counters = HashMap::from([
+        ("eth".into(), failing.clone().with_fallbacks(vec![success])),
+        ("other".into(), failing),
+    ]);
+    let url = serve(routes::multi_router("eth", counters).unwrap()).await;
+    assert_response(
+        &client,
+        &url,
+        "/ready",
+        StatusCode::OK,
+        json!({"status":"ready"}),
+    )
+    .await;
+    let metrics = scrape_metrics(&url).await;
+    assert!(
+        metrics.contains(
+            r#"rust_chain_rpc_attempts_total{chain="eth",endpoint="1",outcome="error"} 1"#
+        ),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains(
+            r#"rust_chain_rpc_attempts_total{chain="eth",endpoint="2",outcome="success"} 1"#
+        ),
+        "{metrics}"
+    );
+    assert!(!metrics.contains("other"));
+    assert!(!metrics.contains("rust_chain_http_requests_total"));
+}
+
+#[tokio::test]
+async fn metrics_use_route_templates_and_isolate_routers() {
+    let url = start_mock_api(MockReply::RpcError).await;
+    let client = http_client();
+    for account in [Address::ZERO, Address::with_last_byte(1)] {
+        let response = client
+            .get(format!("{url}/balance/{account:#x}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    }
+    let metrics = scrape_metrics(&url).await;
+    assert!(
+        metrics.contains(
+            r#"rust_chain_http_requests_total{route="/balance/{address}",status="502"} 2"#
+        ),
+        "{metrics}"
+    );
+    assert!(metrics.contains(
+        r#"rust_chain_http_request_duration_seconds_count{route="/balance/{address}"} 2"#
+    ));
+    assert!(metrics.contains("rust_chain_http_requests_in_flight 0"));
+    assert!(!metrics.contains("0x000000"));
+    assert!(!metrics.contains("127.0.0.1"));
+    let other = start_mock_api(MockReply::RpcError).await;
+    assert!(
+        !scrape_metrics(&other)
+            .await
+            .contains("rust_chain_http_requests_total")
+    );
+}
+
 #[tokio::test]
 async fn rate_limit_is_shared_across_routes_and_ignores_forwarded_headers() {
     let counter = mock_counter(MockReply::RpcError, Address::ZERO).await;
-    let app = routes::multi_router("eth", HashMap::from([("eth".into(), counter)])).unwrap();
-    let url = serve(with_rate_limit(app, 1)).await;
+    let app = routes::multi_router_with_limit("eth", HashMap::from([("eth".into(), counter)]), 1)
+        .unwrap();
+    let url = serve(app).await;
     let client = http_client();
     let response = client
         .get(format!("{url}/balance/invalid"))
@@ -210,6 +325,21 @@ async fn rate_limit_is_shared_across_routes_and_ignores_forwarded_headers() {
     assert_eq!(
         response.json::<Value>().await.unwrap(),
         json!({"code":"rate_limited","message":"Too many requests"})
+    );
+    assert_response(
+        &client,
+        &url,
+        "/health",
+        StatusCode::OK,
+        json!({"status":"ok"}),
+    )
+    .await;
+    let metrics = scrape_metrics(&url).await;
+    assert!(
+        metrics.contains(
+            r#"rust_chain_http_requests_total{route="/chains/{chain}/block",status="429"} 1"#
+        ),
+        "{metrics}"
     );
 }
 
@@ -252,6 +382,19 @@ async fn limits_in_flight_queries_per_chain_across_default_and_named_routes() {
     tokio::time::timeout(Duration::from_secs(3), started.notified())
         .await
         .unwrap();
+    assert!(
+        scrape_metrics(&url)
+            .await
+            .contains("rust_chain_http_requests_in_flight 1")
+    );
+    assert_response(
+        &client,
+        &url,
+        "/ready",
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"status":"unavailable"}),
+    )
+    .await;
     assert_response(
         &client,
         &url,
@@ -307,6 +450,13 @@ async fn bypasses_unresponsive_redis_without_losing_rpc_failover() {
     )
     .await
     .unwrap();
+    let metrics = scrape_metrics(&url).await;
+    assert!(
+        metrics.contains(r#"rust_chain_cache_events_total{chain="default",event="read_error"} 1"#)
+    );
+    assert!(metrics.contains(
+        r#"rust_chain_rpc_attempts_total{chain="default",endpoint="2",outcome="success"} 1"#
+    ));
 }
 
 #[tokio::test]
@@ -391,7 +541,26 @@ async fn redis_caches_successful_reads_by_chain_and_address_until_expiry() {
     let failed = mock_counter(MockReply::RpcError, Address::ZERO)
         .await
         .with_cache(cache, &format!("{namespace}:eth"));
-    assert_eq!(failed.get_block_number().await.unwrap(), 1);
+    let probe_url = start_api(failed.clone()).await;
+    assert_response(&client, &probe_url, "/block", StatusCode::OK, json!("1")).await;
+    assert_response(
+        &client,
+        &probe_url,
+        "/ready",
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"status":"unavailable"}),
+    )
+    .await;
+    let metrics = scrape_metrics(&probe_url).await;
+    assert!(
+        metrics.contains(r#"rust_chain_cache_events_total{chain="default",event="hit"} 1"#),
+        "{metrics}"
+    );
+    assert!(
+        scrape_metrics(&url)
+            .await
+            .contains(r#"rust_chain_cache_events_total{chain="eth",event="miss"}"#)
+    );
     assert!(failed.get_balance(Address::ZERO).await.is_err());
     assert_response(
         &client,
@@ -753,6 +922,13 @@ async fn fails_over_when_primary_rpc_stalls() {
         assert_response(&client, &url, "/block", StatusCode::OK, json!("123")),
     );
     assert!(started.elapsed() < Duration::from_secs(5));
+    let metrics = scrape_metrics(&url).await;
+    assert!(
+        metrics.contains(
+            r#"rust_chain_rpc_attempts_total{chain="default",endpoint="1",outcome="timeout"} 2"#
+        ),
+        "{metrics}"
+    );
 }
 
 #[tokio::test]
