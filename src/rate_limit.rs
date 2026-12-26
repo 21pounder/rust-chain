@@ -14,6 +14,8 @@ use axum::{
 };
 use serde_json::json;
 
+const MAX_TRACKED_PEERS: usize = 65_536;
+
 struct Window {
     start: Instant,
     counts: HashMap<IpAddr, u32>,
@@ -26,7 +28,11 @@ impl Window {
             self.start = now;
             self.counts.clear();
         }
-        let count = self.counts.entry(ip.to_canonical()).or_default();
+        let ip = ip.to_canonical();
+        if !self.counts.contains_key(&ip) && self.counts.len() >= MAX_TRACKED_PEERS {
+            return false;
+        }
+        let count = self.counts.entry(ip).or_default();
         if *count >= self.limit {
             return false;
         }
@@ -89,6 +95,25 @@ mod tests {
         ));
         assert!(window.allow(Ipv4Addr::new(127, 0, 0, 2).into(), start));
         assert!(window.allow(ip.into(), start + Duration::from_secs(1)));
+        assert_eq!(window.counts.len(), 1);
+    }
+
+    #[test]
+    fn caps_distinct_peers_until_the_next_window() {
+        let start = Instant::now();
+        let mut window = Window {
+            start,
+            counts: HashMap::new(),
+            limit: 1,
+        };
+        for address in 0..MAX_TRACKED_PEERS {
+            assert!(window.allow(IpAddr::V6((address as u128).into()), start));
+        }
+        assert!(!window.allow(IpAddr::V6((MAX_TRACKED_PEERS as u128).into()), start));
+        assert!(window.allow(
+            IpAddr::V6((MAX_TRACKED_PEERS as u128).into()),
+            start + Duration::from_secs(1)
+        ));
         assert_eq!(window.counts.len(), 1);
     }
 }

@@ -169,7 +169,7 @@ Redis caches successful reads of `/block`, `/balance/{address}` and `/token-bala
 
 Without `REDIS_URL`, reads go directly to RPC. Redis reads and writes each have a separate 50 ms timeout. If Redis is unavailable, the service continues querying RPC. A cache hit uses no RPC slot. On a miss, the chain holds one slot across all failover attempts and rejects excess queries immediately with HTTP 503.
 
-The HTTP limit counts cache hits and all chains together for the direct TCP peer. Behind a reverse proxy, clients sharing the proxy IP share a quota. Forwarded headers are ignored. A 429 response includes `Retry-After: 1`.
+The HTTP limit counts cache hits and all chains together for the direct TCP peer. Behind a reverse proxy, clients sharing the proxy IP share a quota. Forwarded headers are ignored. Each process tracks at most 65,536 distinct peer IPs in a one-second window; new peers receive 429 while the table is full. A 429 response includes `Retry-After: 1`.
 
 ### Docker deployment
 
